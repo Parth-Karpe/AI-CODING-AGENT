@@ -43,7 +43,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * never passed to the user: it can echo request details.
  */
 async function post(path, body) {
-  const attempts = 3;
+  // With the shared slot limit (globalSlots.js) a 429 should be rare; when
+  // one still comes (another app on the same key, a provider hiccup), back
+  // off with jitter and honour Retry-After rather than failing at once.
+  const attempts = 5;
   const idempotencyKey = crypto.randomUUID();
   for (let i = 0; i < attempts; i += 1) {
     let res;
@@ -61,7 +64,7 @@ async function post(path, body) {
     } catch (err) {
       console.error(`[exec] remote request failed (attempt ${i + 1}/${attempts}): ${err.name}`);
       if (i < attempts - 1) {
-        await sleep(500 * 2 ** i);
+        await sleep(500 * 2 ** i + Math.floor(Math.random() * 500));
         continue;
       }
       throw busyError();
@@ -74,7 +77,10 @@ async function post(path, body) {
       console.error(`[exec] remote runner HTTP ${res.status} (attempt ${i + 1}/${attempts})`);
       if (i < attempts - 1) {
         const retryAfter = Number(res.headers.get('retry-after'));
-        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : 1000 * 2 ** i);
+        await sleep(
+          (Number.isFinite(retryAfter) && retryAfter > 0 ? Math.min(retryAfter, 10) * 1000 : Math.min(8000, 1000 * 2 ** i))
+            + Math.floor(Math.random() * 1000),
+        );
         continue;
       }
       throw busyError();

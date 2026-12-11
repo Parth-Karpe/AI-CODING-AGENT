@@ -202,6 +202,8 @@ function Workspace({ questionId }) {
   const [submitResult, setSubmitResult] = useState(null);
   const [confidence, setConfidence] = useState(0);
   const [busy, setBusy] = useState(null);
+  // Shown on the Submit button while a queued submission waits or grades.
+  const [gradingStatus, setGradingStatus] = useState(null);
   const [error, setError] = useState(null);
   const [tab, setTab] = useState('tests');
   const [customInput, setCustomInput] = useState('');
@@ -405,12 +407,47 @@ function Workspace({ questionId }) {
   const execute = async (kind) => {
     setBusy(kind);
     setError(null);
+    setGradingStatus(null);
     if (kind === 'run') setSubmitResult(null);
     try {
-      const res = await api(`/code/${kind}`, {
+      const send = () => api(`/code/${kind}`, {
         method: 'POST',
-        body: { questionId, language, code, ...(kind === 'submit' && confidence ? { confidence } : {}) },
+        body: {
+          questionId, language, code,
+          ...(kind === 'submit' ? { async: true } : {}),
+          ...(kind === 'submit' && confidence ? { confidence } : {}),
+        },
       });
+      let res;
+      // The runner answers 503 when it stays busy for a whole minute (a full
+      // class running at once). Try a Run twice more before showing an error.
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          res = await send();
+          break;
+        } catch (e) {
+          if (e.status !== 503 || attempt >= 2) throw e;
+          setGradingStatus('Runner busy, retrying…');
+          await new Promise((r) => setTimeout(r, 3000 + Math.random() * 3000));
+        }
+      }
+      // A submit is queued and graded in the background: poll until done.
+      // Each poll may itself do the grading, so it can take a while to answer.
+      if (kind === 'submit' && res.jobId) {
+        const started = Date.now();
+        while (res.status === 'queued' || res.status === 'running') {
+          setGradingStatus(res.ahead > 0 ? `Queued: ${res.ahead} ahead of you…` : 'Grading…');
+          if (Date.now() - started > 10 * 60 * 1000) throw new Error('Grading is taking too long. Check your submission history in a few minutes.');
+          await new Promise((r) => setTimeout(r, 1500));
+          try {
+            res = await api(`/code/submit/${res.jobId}`);
+          } catch (e) {
+            // A dropped poll is not a failed submission: keep waiting.
+            if (e.status === 401 || e.status === 404) throw e;
+          }
+        }
+        if (res.status === 'error') throw new Error(res.error || 'Grading failed. Please submit again.');
+      }
       if (kind === 'run') {
         setRunResult(res);
         setTab('tests');
@@ -426,6 +463,7 @@ function Workspace({ questionId }) {
       return false;
     } finally {
       setBusy(null);
+      setGradingStatus(null);
     }
   };
   const executeRef = useRef(execute);
@@ -841,7 +879,7 @@ function Workspace({ questionId }) {
               className="sm" onClick={() => execute('run')} disabled={!canRun}
               title="Run against the sample tests (Ctrl+Enter)"
             >
-              {busy === 'run' ? <span className="spin" /> : null} Run
+              {busy === 'run' ? <span className="spin" /> : null} {busy === 'run' && gradingStatus ? gradingStatus : 'Run'}
               <kbd>Ctrl↵</kbd>
             </button>
             <select
@@ -861,7 +899,7 @@ function Workspace({ questionId }) {
               className="sm ok" onClick={() => execute('submit')} disabled={!canSubmit}
               title={timeExpired ? 'Time is up for this timed assignment.' : 'Submit for grading against the full hidden suite (Ctrl+Shift+Enter)'}
             >
-              {busy === 'submit' ? <span className="spin" /> : null} Submit
+              {busy === 'submit' ? <span className="spin" /> : null} {busy === 'submit' && gradingStatus ? gradingStatus : 'Submit'}
               <kbd>Ctrl⇧↵</kbd>
             </button>
           </div>

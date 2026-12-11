@@ -89,9 +89,11 @@ export function createApp() {
   // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
     const status = err.status ?? 500;
-    if (status >= 500) console.error('[error]', err);
+    // 503 is our own "code runner busy" answer: expected under load, and its
+    // message is written for students, so show it rather than a generic error.
+    if (status >= 500 && status !== 503) console.error('[error]', err);
     res.status(status).json({
-      error: status >= 500 && config.env === 'production' ? 'Internal server error.' : err.message,
+      error: status >= 500 && status !== 503 && config.env === 'production' ? 'Internal server error.' : err.message,
       code: err.code,
       ...(err.attempts ? { attempts: err.attempts } : {}),
     });
