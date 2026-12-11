@@ -27,3 +27,6 @@ Thumbs.db
 # Editor
 .vscode/
 .idea/
+
+# Real student rosters (names, SRNs): never commit
+*.local.csv

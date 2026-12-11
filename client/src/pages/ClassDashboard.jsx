@@ -5,6 +5,7 @@ import {
 } from 'recharts';
 import { api } from '../api.js';
 import { getToken } from '../api.js';
+import { ClassQuizzesCard } from './ClassQuizzes.jsx';
 import {
   Stat, Pill, Meter, Empty, ErrorBox, Loading, CHART, TOPIC_LABEL, fmtScore, fmtDate,
 } from '../ui.jsx';
@@ -183,6 +184,8 @@ export default function ClassDashboard() {
       <ErrorBox error={downloadError} />
 
       <ErrorBox error={error} />
+
+      <ClassQuizzesCard classId={id} />
 
       <div className="grid cols-5" style={{ marginBottom: 14 }}>
         <Stat label="Students" value={summary.members} />

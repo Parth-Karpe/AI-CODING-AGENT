@@ -9,6 +9,7 @@ import Learn from './pages/Learn.jsx';
 import Classes from './pages/Classes.jsx';
 import ClassDashboard from './pages/ClassDashboard.jsx';
 import ClassStudent from './pages/ClassStudent.jsx';
+import { ClassQuizList, QuizEditor, QuizResults, MyQuizzes, TakeQuiz } from './pages/ClassQuizzes.jsx';
 import AuthorProblem from './pages/AuthorProblem.jsx';
 import AssignmentStatus from './pages/AssignmentStatus.jsx';
 import Problems from './pages/Problems.jsx';
@@ -51,6 +52,7 @@ const ROLE_CONFIG = {
       { to: '/goals', label: 'Goals', icon: '★' },
       { to: '/peer-review', label: 'Peer review', icon: '⇄' },
       { to: '/classes', label: 'My classes', icon: '◧' },
+      { to: '/quizzes', label: 'Class quizzes', icon: '☑' },
       { to: '/profile', label: 'Profile', icon: '◍' },
       { to: '/settings', label: 'Settings', icon: '⚙' },
     ],
@@ -72,6 +74,8 @@ const ROLE_CONFIG = {
       ['/goals', <Achievements />],
       ['/peer-review', <PeerReview />],
       ['/classes', <Classes />],
+      ['/quizzes', <MyQuizzes />],
+      ['/quizzes/:classId/:quizId', <TakeQuiz />],
       ['/profile', <Profile />],
       ['/settings', <Settings />],
     ],
@@ -92,6 +96,10 @@ const ROLE_CONFIG = {
       ['/classes/:id', <ClassDashboard />],
       ['/classes/:id/students/:userId', <ClassStudent />],
       ['/classes/:id/assignments/:questionId', <AssignmentStatus />],
+      ['/classes/:id/quizzes', <ClassQuizList />],
+      ['/classes/:id/quizzes/new', <QuizEditor />],
+      ['/classes/:id/quizzes/:quizId', <QuizResults />],
+      ['/classes/:id/quizzes/:quizId/edit', <QuizEditor />],
       ['/faculty/students', <AdminStudents scope="faculty" />],
       ['/faculty/students/:id', <AdminUserDetail scope="faculty" />],
       ['/author', <AuthorProblem />],
@@ -124,6 +132,10 @@ const ROLE_CONFIG = {
       ['/classes/:id', <ClassDashboard />],
       ['/classes/:id/students/:userId', <ClassStudent />],
       ['/classes/:id/assignments/:questionId', <AssignmentStatus />],
+      ['/classes/:id/quizzes', <ClassQuizList />],
+      ['/classes/:id/quizzes/new', <QuizEditor />],
+      ['/classes/:id/quizzes/:quizId', <QuizResults />],
+      ['/classes/:id/quizzes/:quizId/edit', <QuizEditor />],
       ['/practice/:questionId', <Practice />], // preview a problem
       ['/settings', <Settings />],
     ],

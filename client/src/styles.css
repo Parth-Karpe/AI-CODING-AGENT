@@ -251,6 +251,7 @@ pre {
 .alert.error { border-color: var(--bad-border); background: var(--bad-bg); color: #8f1a1a; }
 .alert.warn { border-color: var(--warn-border); background: var(--warn-bg); color: #7c4a06; }
 .alert.ok { border-color: var(--ok-border); background: var(--ok-bg); color: #14602f; }
+.alert.info { border-color: var(--info-border); background: var(--info-bg); color: var(--info); }
 
 .meter { height: 6px; background: var(--bg-elev-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
 .meter > span { display: block; height: 100%; background: var(--accent); }

@@ -10,6 +10,7 @@ import { submissionsRouter } from './routes/submissions.js';
 import { analyticsRouter } from './routes/analytics.js';
 import { learnRouter } from './routes/learn.js';
 import { classesRouter } from './routes/classes.js';
+import { classQuizzesRouter } from './routes/classQuizzes.js';
 import { adminRouter } from './routes/admin.js';
 import { engagementRouter } from './routes/engagement.js';
 import { peerRouter } from './routes/peer.js';
@@ -61,6 +62,7 @@ export function createApp() {
   app.use('/api/submissions', submissionsRouter);
   app.use('/api/learn', learnRouter);
   app.use('/api/classes', classesRouter);
+  app.use('/api', classQuizzesRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/engagement', engagementRouter);
   app.use('/api/peer-review', peerRouter);

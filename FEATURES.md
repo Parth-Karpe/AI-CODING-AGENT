@@ -144,6 +144,19 @@ precision or an invented population percentile.
   the same moment), for an in-class pop quiz. The instructor watches a
   real-time pass-rate tally; no submission is ever blocked once the quiz
   ends, only the tally is scoped to the quiz window.
+- **Topic MCQ quizzes for a class** — a faculty member writes a
+  multiple-choice quiz (2–6 options per question, one correct, optional code
+  snippet, marks and explanation) under any of the 15 DSA topics, for one of
+  their classes. A quiz is a draft until opened; once open, every member of
+  that class can answer it **once** (from *Class quizzes* in the student
+  menu). Marking happens on the server. A quiz can have a due time (it closes
+  itself) and a per-student time limit (questions stay hidden until the
+  student presses Start, and answers are handed in automatically at zero). The
+  correct answers and explanations go to a student only after the quiz closes,
+  so they can't be passed around while classmates are still answering. Faculty
+  see every student's marks and answers, how many students picked each option,
+  and can export a CSV. Once any student has started a quiz, its questions
+  are locked, though it can still be renamed, closed, reopened or re-dated.
 - **Faculty notes** — a private, per-class note on a student, visible only
   to instructors who share a class with them, never the student.
 - **Skill-level override** — an instructor can correct a student's skill

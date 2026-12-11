@@ -387,3 +387,55 @@ CREATE TABLE IF NOT EXISTS grading_jobs (
 
 CREATE INDEX IF NOT EXISTS idx_grading_jobs_status ON grading_jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_grading_jobs_user ON grading_jobs(user_id, id);
+
+-- ---------------------------------------------------------------------------
+-- Class MCQ quizzes: a faculty member writes a multiple-choice quiz under one
+-- DSA topic for one class; every member of that class may answer it once.
+-- status: draft (faculty only) | open (members may answer) | closed.
+-- Correct answers are sent to a student only after the quiz is closed or past
+-- its due time, so they cannot be passed on while classmates are still taking it.
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS class_quizzes (
+  id                 SERIAL PRIMARY KEY,
+  public_id          TEXT    NOT NULL UNIQUE,
+  class_id           INTEGER NOT NULL REFERENCES classes(id) ON DELETE CASCADE,
+  topic_slug         TEXT    NOT NULL,
+  title              TEXT    NOT NULL,
+  description        TEXT    NOT NULL DEFAULT '',
+  status             TEXT    NOT NULL DEFAULT 'draft',
+  due_at             TIMESTAMPTZ,
+  time_limit_minutes INTEGER,
+  created_by         INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_quizzes_class ON class_quizzes(class_id, topic_slug);
+
+CREATE TABLE IF NOT EXISTS class_quiz_questions (
+  id            SERIAL PRIMARY KEY,
+  quiz_id       INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
+  ordinal       INTEGER NOT NULL,
+  prompt        TEXT    NOT NULL,
+  code_snippet  TEXT,
+  options_json  TEXT    NOT NULL,          -- JSON array of option strings
+  correct_index INTEGER NOT NULL,
+  explanation   TEXT    NOT NULL DEFAULT '',
+  points        INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_quiz_questions_quiz ON class_quiz_questions(quiz_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS class_quiz_attempts (
+  id           SERIAL PRIMARY KEY,
+  quiz_id      INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
+  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  submitted_at TIMESTAMPTZ,
+  answers_json TEXT,                       -- JSON array: chosen option index per question, null = skipped
+  score        INTEGER,
+  max_score    INTEGER,
+  UNIQUE (quiz_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_quiz_attempts_user ON class_quiz_attempts(user_id);
