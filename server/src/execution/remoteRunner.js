@@ -43,7 +43,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * never passed to the user: it can echo request details.
  */
 async function post(path, body) {
-  // With the shared slot limit (globalSlots.js) a 429 should be rare; when
+  // With the shared run queue (gradingQueue.js) a 429 should be rare; when
   // one still comes (another app on the same key, a provider hiccup), back
   // off with jitter and honour Retry-After rather than failing at once.
   const attempts = 5;

@@ -14,7 +14,7 @@ import { traceExecution } from '../evaluation/trace.js';
 import {
   runVisibleTests, submitSolution, screen, runCustomInput, MAX_CUSTOM_INPUT_BYTES,
 } from '../evaluation/evaluate.js';
-import { enqueueSubmission, processJob, getJobForUser, jobNeedsGrader } from '../evaluation/gradingQueue.js';
+import { enqueueJob, pollJob, buildRunResponse } from '../evaluation/gradingQueue.js';
 import { languageIds, toolchainAvailability, getLanguage } from '../execution/languages.js';
 
 export const codeRouter = Router();
@@ -32,17 +32,15 @@ const payload = z.object({
   questionId: z.string().min(1).max(64),
   language: z.enum(languageIds()),
   code: z.string().min(1).max(100_000),
+  // true: answer 202 with a job id at once and run in the shared queue (the
+  // web client does this). Absent/false: run inside the request, as before.
+  async: z.boolean().optional(),
 });
 
 // Submitting optionally carries a self-rated confidence (1-5): "how sure are
 // you this passes?" Asked only at submit time, never at run, since it is
 // meant to be compared against a real verdict, not a sample-test peek.
-const submitPayload = payload.extend({
-  confidence: z.number().int().min(1).max(5).optional(),
-  // true: answer 202 with a job id at once and grade in the queue (the web
-  // client does this). Absent/false: grade inside the request, as before.
-  async: z.boolean().optional(),
-});
+const submitPayload = payload.extend({ confidence: z.number().int().min(1).max(5).optional() });
 
 /** Reject languages with no toolchain on this host before we spawn anything. */
 function assertRunnable(language) {
@@ -71,26 +69,23 @@ codeRouter.post('/run', requireAuth, executionLimiter, validate(payload), async 
     const screened = screen(req.body.language, req.body.code);
     if (!screened.ok) return res.status(400).json({ error: screened.reason });
 
+    if (req.body.async) {
+      const jobId = await enqueueJob({
+        kind: 'run',
+        userId: req.user.id,
+        questionPublicId: req.body.questionId,
+        language: req.body.language,
+        code: req.body.code,
+      });
+      return res.status(202).json({ jobId, status: 'queued' });
+    }
+
     const result = await runVisibleTests({
       question,
       language: req.body.language,
       code: req.body.code,
     });
-
-    const firstError = result.compile.ok
-      ? result.tests.find((t) => t.stderr)?.stderr ?? ''
-      : result.compile.output;
-
-    return res.json({
-      compiled: result.compile.ok,
-      compileOutput: result.compile.ok ? '' : result.compile.output,
-      allPassed: result.allPassed,
-      tests: result.tests,
-      // Deterministic pattern match against the raw error text above — see
-      // explainError.js. null when nothing in the catalogue matches.
-      errorExplanation: explainError(firstError),
-      note: 'These are the sample tests only. Submitting also runs the hidden test suite.',
-    });
+    return res.json(buildRunResponse(result));
   } catch (err) {
     return next(err);
   }
@@ -238,7 +233,8 @@ codeRouter.post('/submit', requireAuth, executionLimiter, validate(submitPayload
     if (!screened.ok) return res.status(400).json({ error: screened.reason });
 
     if (req.body.async) {
-      const jobId = await enqueueSubmission({
+      const jobId = await enqueueJob({
+        kind: 'submit',
         userId: req.user.id,
         questionPublicId: req.body.questionId,
         language: req.body.language,
@@ -267,26 +263,23 @@ codeRouter.post('/submit', requireAuth, executionLimiter, validate(submitPayload
 });
 
 /**
- * GET /api/code/submit/:jobId — state of a queued submission.
+ * GET /api/code/jobs/:jobId -- state of a queued Run or Submit.
  *
- * Polled by the client after an async submit. If the job is still waiting
- * for a grader (nobody claimed it, or its grader died), this request grades
- * it itself before answering, so the queue drains with no worker process.
+ * Polled by the client. While the job waits, the poll also helps move the
+ * line (gradingQueue.js), so the queue drains with no worker process.
+ * GET /api/code/submit/:jobId is the same, kept for clients already loaded.
  */
-codeRouter.get('/submit/:jobId', requireAuth, async (req, res, next) => {
+const jobStatus = async (req, res, next) => {
   try {
-    const jobId = String(req.params.jobId).slice(0, 40);
-    let job = await getJobForUser(jobId, req.user.id);
-    if (!job) return res.status(404).json({ error: 'Submission not found.' });
-    if ((job.status === 'queued' || job.status === 'running') && (await jobNeedsGrader(jobId))) {
-      await processJob(jobId);
-      job = await getJobForUser(jobId, req.user.id);
-    }
+    const job = await pollJob(String(req.params.jobId).slice(0, 40), req.user.id);
+    if (!job) return res.status(404).json({ error: 'Not found.' });
     return res.json(job);
   } catch (err) {
     return next(err);
   }
-});
+};
+codeRouter.get('/jobs/:jobId', requireAuth, jobStatus);
+codeRouter.get('/submit/:jobId', requireAuth, jobStatus);
 
 /** GET /api/code/languages — which toolchains this host actually has. */
 codeRouter.get('/languages', requireAuth, (req, res) => {

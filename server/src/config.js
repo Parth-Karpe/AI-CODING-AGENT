@@ -149,15 +149,13 @@ export const config = {
       // Requests in flight at once. The Free plan allows 4 and answers 429
       // straight away past that, so stay one below it by default.
       concurrency: Math.max(1, num(process.env.ONLINECOMPILER_CONCURRENCY, 3)),
-      // The same limit, but shared by every server instance through the
-      // database (see execution/globalSlots.js). Needed on Vercel, where many
-      // instances each have their own in-memory limit. 0 turns it off.
+      // How many queued Run/Submit jobs may run at once across ALL server
+      // instances (see evaluation/gradingQueue.js). Needed on Vercel, where
+      // each instance has its own in-memory limit above.
       globalConcurrency: num(
         process.env.ONLINECOMPILER_GLOBAL_CONCURRENCY,
         Math.max(1, num(process.env.ONLINECOMPILER_CONCURRENCY, 3)),
       ),
-      // How long one run may wait for a shared slot before "busy" (ms).
-      slotWaitMs: num(process.env.ONLINECOMPILER_SLOT_WAIT_MS, 60_000),
     },
     /**
      * Where TRUSTED code runs: reference solutions and test generators the

@@ -351,21 +351,12 @@ CREATE TABLE IF NOT EXISTS live_sessions (
 
 CREATE INDEX IF NOT EXISTS idx_live_sessions_class ON live_sessions(class_id, status);
 
--- Shared limit on code-runner requests across every server instance. On
--- Vercel each instance has its own memory, so an in-process semaphore cannot
--- stop ten instances from sending thirty runs to a provider that allows four.
--- One row per slot; a holder leases a free (or expired) row for one run.
-CREATE TABLE IF NOT EXISTS exec_slots (
-  slot        INTEGER PRIMARY KEY,
-  holder      TEXT,
-  lease_until TIMESTAMPTZ
-);
+-- Left over from the first version of the run limit; the queue replaced it.
+DROP TABLE IF EXISTS exec_slots;
 
-INSERT INTO exec_slots (slot) SELECT generate_series(1, 32) ON CONFLICT (slot) DO NOTHING;
-
--- Submissions waiting to be graded. POST /api/code/submit (async) adds a row
--- and answers at once; the row is graded in the background and by the
--- student's polls, whichever claims it first.
+-- The first-come, first-served line for Run and Submit (see
+-- evaluation/gradingQueue.js). A click adds a row and answers at once; at
+-- most a few rows are 'running' across all server instances.
 CREATE TABLE IF NOT EXISTS grading_jobs (
   id                 SERIAL PRIMARY KEY,
   public_id          TEXT    NOT NULL UNIQUE,
@@ -384,6 +375,8 @@ CREATE TABLE IF NOT EXISTS grading_jobs (
   started_at         TIMESTAMPTZ,
   finished_at        TIMESTAMPTZ
 );
+
+ALTER TABLE grading_jobs ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'submit'; -- run | submit
 
 CREATE INDEX IF NOT EXISTS idx_grading_jobs_status ON grading_jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_grading_jobs_user ON grading_jobs(user_id, id);

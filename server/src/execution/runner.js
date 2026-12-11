@@ -7,7 +7,6 @@ import { config } from '../config.js';
 import { getLanguage, localToolchainAvailable } from './languages.js';
 import { startMemoryMonitor } from './memory.js';
 import { runProgramRemote } from './remoteRunner.js';
-import { acquireGlobalSlot } from './globalSlots.js';
 
 /**
  * Host-process sandbox.
@@ -80,16 +79,9 @@ function releaseRemote() {
 
 async function runRemoteQueued(opts) {
   await acquireRemote();
-  let releaseGlobal = null;
   try {
-    // node --test points at a mock provider and may have no database tables
-    // for this; the shared limit only matters against the real provider.
-    if (config.exec.remote.globalConcurrency > 0 && !process.env.NODE_TEST_CONTEXT) {
-      releaseGlobal = await acquireGlobalSlot();
-    }
     return await runProgramRemote(opts);
   } finally {
-    if (releaseGlobal) await releaseGlobal();
     releaseRemote();
   }
 }

@@ -414,13 +414,14 @@ function Workspace({ questionId }) {
         method: 'POST',
         body: {
           questionId, language, code,
-          ...(kind === 'submit' ? { async: true } : {}),
+          // Run and Submit wait their turn in the server's queue.
+          async: true,
           ...(kind === 'submit' && confidence ? { confidence } : {}),
         },
       });
       let res;
-      // The runner answers 503 when it stays busy for a whole minute (a full
-      // class running at once). Try a Run twice more before showing an error.
+      // A 503 means the server could not take the request right now (busy
+      // runner or database). Try twice more before showing an error.
       for (let attempt = 0; ; attempt += 1) {
         try {
           res = await send();
@@ -431,22 +432,26 @@ function Workspace({ questionId }) {
           await new Promise((r) => setTimeout(r, 3000 + Math.random() * 3000));
         }
       }
-      // A submit is queued and graded in the background: poll until done.
-      // Each poll may itself do the grading, so it can take a while to answer.
-      if (kind === 'submit' && res.jobId) {
+      // Queued: poll until done. A poll may itself run jobs from the front
+      // of the line, so it can take a while to answer.
+      if (res.jobId) {
         const started = Date.now();
         while (res.status === 'queued' || res.status === 'running') {
-          setGradingStatus(res.ahead > 0 ? `Queued: ${res.ahead} ahead of you…` : 'Grading…');
+          setGradingStatus(
+            res.status === 'queued' && res.ahead > 0
+              ? `Queued: ${res.ahead} ahead of you…`
+              : kind === 'submit' ? 'Grading…' : 'Running…',
+          );
           if (Date.now() - started > 10 * 60 * 1000) throw new Error('Grading is taking too long. Check your submission history in a few minutes.');
-          await new Promise((r) => setTimeout(r, 1500));
+          await new Promise((r) => setTimeout(r, 2000));
           try {
-            res = await api(`/code/submit/${res.jobId}`);
+            res = { ...res, ...(await api(`/code/jobs/${res.jobId}`)) };
           } catch (e) {
             // A dropped poll is not a failed submission: keep waiting.
             if (e.status === 401 || e.status === 404) throw e;
           }
         }
-        if (res.status === 'error') throw new Error(res.error || 'Grading failed. Please submit again.');
+        if (res.status === 'error') throw new Error(res.error || 'Something went wrong. Please try again.');
       }
       if (kind === 'run') {
         setRunResult(res);
