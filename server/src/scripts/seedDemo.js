@@ -273,7 +273,27 @@ async function seed(rosterFile) {
     let done = 0;
     let graded = 0;
     const tally = {};
+    const failed = [];
     await pool(todo, CONCURRENCY, async (s) => {
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          await seedStudent(s);
+          return;
+        } catch (err) {
+          console.error(`\n  ${s.name} (${s.srn}) attempt ${attempt} failed: ${err.message}`);
+          await new Promise((r) => setTimeout(r, 2000 * attempt));
+          // Do not pile a second set of submissions on top of a partial one.
+          const n = await db.get('SELECT COUNT(*) AS n FROM submissions WHERE user_id = ?', s.user.id).catch(() => ({ n: 0 }));
+          if (n.n > 0) { done += 1; return; }
+        }
+      }
+      failed.push(s);
+    });
+    process.stdout.write('\n');
+    if (failed.length) console.log(`Students left without submissions after 3 tries: ${failed.map((s) => s.srn).join(', ')}`);
+    console.log('Verdicts:', JSON.stringify(tally));
+
+    async function seedStudent(s) {
       const rand = rng(s.srn);
       const level = levelOf(rand);
       s.level = level;
@@ -314,9 +334,7 @@ async function seed(rosterFile) {
       await db.run('UPDATE users SET last_seen_at = (SELECT MAX(submitted_at) FROM submissions WHERE user_id = ?) WHERE id = ?', s.user.id, s.user.id);
       done += 1;
       process.stdout.write(`\r  students ${done}/${todo.length}, submissions graded ${graded}      `);
-    });
-    process.stdout.write('\n');
-    console.log('Verdicts:', JSON.stringify(tally));
+    }
 
     // ---- class quizzes ----
     if (facultyToken) {

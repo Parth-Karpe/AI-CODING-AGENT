@@ -201,6 +201,11 @@ export async function transaction(fn) {
     return fn();
   }
   const client = await getPool().connect();
+  // A connection that drops mid-transaction emits 'error' on the client. With
+  // no listener that is an uncaught exception that kills the whole process;
+  // the failing query already rejects, so this only has to swallow the event.
+  const onError = (err) => console.error('[db] connection error in transaction:', err.message);
+  client.on('error', onError);
   try {
     await client.query('BEGIN');
     const result = await txStorage.run(client, fn);
@@ -214,6 +219,7 @@ export async function transaction(fn) {
     }
     throw err;
   } finally {
+    client.off('error', onError);
     client.release();
   }
 }
