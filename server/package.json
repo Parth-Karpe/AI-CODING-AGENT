@@ -10,7 +10,8 @@
     "doctor": "node src/scripts/doctor.js",
     "seed:fixtures": "node src/scripts/seedFixtures.js",
     "test": "node --test --test-concurrency=1 test/*.test.js",
-    "set-role": "node src/scripts/setRole.js"
+    "set-role": "node src/scripts/setRole.js",
+    "ai:check": "node src/scripts/aiCheck.js"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.117.1",

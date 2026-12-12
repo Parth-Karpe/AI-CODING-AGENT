@@ -1,49 +1,89 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadFile } from '../api.js';
 import { Stat, Pill, Meter, Empty, ErrorBox, Loading } from '../ui.jsx';
 
 /**
- * Class MCQ quizzes, organised under the DSA topics.
+ * Class quizzes: descriptive questions on a DSA topic, written by a model,
+ * marked by two other models, with faculty review of disagreements.
  *
- * Faculty: ClassQuizList (per class, grouped by topic) -> QuizEditor -> QuizResults.
- * Students: MyQuizzes (every class they are in) -> TakeQuiz.
+ * Faculty: ClassQuizList -> QuizEditor (generate, edit) -> QuizResults; ReviewQueue.
+ * Students: MyQuizzes -> TakeQuiz.
  */
 
 const STATUS_TONE = { draft: '', open: 'ok', closed: 'warn' };
-const STATUS_TEXT = { draft: 'draft', open: 'open', closed: 'closed' };
-const LETTERS = 'ABCDEF';
 
-/** ISO string -> value for <input type="datetime-local">, in the viewer's own time zone. */
+const MARKING = {
+  grading: { tone: 'info', label: 'being marked' },
+  needs_review: { tone: 'warn', label: 'faculty review' },
+  graded: { tone: 'ok', label: 'marked' },
+};
+const ANSWER_STATUS = {
+  queued: { tone: 'info', label: 'waiting for the models' },
+  grading: { tone: 'info', label: 'being marked' },
+  graded: { tone: 'ok', label: 'marked' },
+  needs_review: { tone: 'warn', label: 'models disagree: faculty review' },
+  reviewed: { tone: 'ok', label: 'set by faculty' },
+  error: { tone: 'bad', label: 'marking failed: faculty review' },
+};
+
 function toLocalInput(iso) {
   if (!iso) return '';
   const d = new Date(iso);
   return new Date(d.getTime() - d.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 const fromLocalInput = (v) => (v ? new Date(v).toISOString() : null);
-
-function fmtDateTime(iso) {
-  if (!iso) return '';
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
+const fmtDateTime = (iso) => (iso ? new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '');
+const shortModel = (m) => String(m ?? '').split('/').pop();
+const fmtMarks = (n) => (n == null ? '—' : String(Math.round(n * 10) / 10));
 
 function fmtClock(seconds) {
   const s = Math.max(0, seconds);
   const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  const mm = String(m).padStart(2, '0');
-  const ss = String(sec).padStart(2, '0');
+  const mm = String(Math.floor((s % 3600) / 60)).padStart(2, '0');
+  const ss = String(s % 60).padStart(2, '0');
   return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
-/** Group quizzes under every topic, in the canonical topic order. */
-function byTopic(topics, quizzes) {
-  return topics.map((t) => ({ ...t, quizzes: quizzes.filter((q) => q.topic === t.slug) }));
+/* ==================================================================== *
+ * Shared: one marked answer (both models, average, final)
+ * ==================================================================== */
+
+export function AnswerMarks({ r, threshold }) {
+  if (!r) return null;
+  const st = ANSWER_STATUS[r.status] ?? { tone: '', label: r.status };
+  const grader = (label, g) => (
+    <div className="card" style={{ padding: '10px 12px', margin: 0, flex: 1, minWidth: 200 }}>
+      <div className="row between" style={{ fontSize: 12, color: 'var(--text-faint)' }}>
+        <span>{label}</span>
+        {g ? <span className="mono" title={g.model}>{shortModel(g.model)}</span> : null}
+      </div>
+      <div style={{ fontSize: 20, fontWeight: 700, margin: '2px 0' }}>{g ? `${fmtMarks(g.score)} / ${r.maxMarks}` : '…'}</div>
+      {g?.feedback ? <div style={{ fontSize: 12.5, color: 'var(--text-dim)' }}>{g.feedback}</div> : null}
+    </div>
+  );
+  return (
+    <div style={{ marginTop: 10 }}>
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'stretch' }}>
+        {grader('Model A', r.graderA)}
+        {grader('Model B', r.graderB)}
+        <div className="card" style={{ padding: '10px 12px', margin: 0, minWidth: 170 }}>
+          <div style={{ fontSize: 12, color: 'var(--text-faint)' }}>Average · final</div>
+          <div style={{ fontSize: 13, margin: '2px 0' }}>
+            Average <strong>{fmtMarks(r.average)}</strong>
+            {r.difference != null ? <span style={{ color: 'var(--text-faint)' }}> · gap {fmtMarks(r.difference)}{threshold != null ? ` (limit ${threshold})` : ''}</span> : null}
+          </div>
+          <div style={{ fontSize: 20, fontWeight: 700 }}>{r.finalScore == null ? 'pending' : `${fmtMarks(r.finalScore)} / ${r.maxMarks}`}</div>
+          <Pill tone={st.tone}>{st.label}</Pill>
+        </div>
+      </div>
+      {r.reviewComment ? <div className="quiz-why"><strong>Faculty:</strong> {r.reviewComment}</div> : null}
+    </div>
+  );
 }
 
 /* ==================================================================== *
- * Faculty: the quizzes of one class, grouped by topic
+ * Faculty: quizzes of one class, by topic
  * ==================================================================== */
 
 export function ClassQuizList() {
@@ -51,7 +91,6 @@ export function ClassQuizList() {
   const [data, setData] = useState(null);
   const [cls, setCls] = useState(null);
   const [error, setError] = useState(null);
-  const [showEmpty, setShowEmpty] = useState(false);
 
   const load = () => {
     setError(null);
@@ -63,8 +102,8 @@ export function ClassQuizList() {
   if (error && !data) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
   if (!data) return <div className="page"><Loading rows={5} /></div>;
 
-  const groups = byTopic(data.topics, data.quizzes);
-  const visible = showEmpty ? groups : groups.filter((g) => g.quizzes.length > 0);
+  const topics = data.topics.filter((t) => data.quizzes.some((q) => q.topic === t.slug));
+  const reviewTotal = data.quizzes.reduce((s, q) => s + q.needsReview, 0);
 
   return (
     <div className="page" style={{ maxWidth: 1080 }}>
@@ -73,64 +112,60 @@ export function ClassQuizList() {
           <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to={`/classes/${id}`}>← {cls?.name ?? 'Class dashboard'}</Link></div>
           <h1>Topic quizzes</h1>
           <p>
-            Multiple-choice quizzes for this class, under each DSA topic. Every student in the class can answer an open
-            quiz once; it is marked automatically, and students see the correct answers after the quiz closes.
+            Pick a DSA topic and an AI model writes 5 descriptive questions for you to check. Two other models mark every
+            answer; the final mark is their average, and answers where they disagree come to you for review.
           </p>
         </div>
-        <NewQuizButton classId={id} topics={data.topics} />
+        <Link className="btn primary" to={`/classes/${id}/quizzes/new`}>New quiz</Link>
       </div>
 
+      {!data.ai.configured ? (
+        <div className="alert warn" style={{ marginBottom: 14 }}>
+          AI models are not configured on this server yet, so questions can't be generated or marked.
+        </div>
+      ) : null}
+      {reviewTotal ? (
+        <div className="alert warn" style={{ marginBottom: 14 }}>
+          <strong>{reviewTotal} answer{reviewTotal === 1 ? '' : 's'}</strong> need your decision. <Link to="/faculty/review">Open the review queue</Link>
+        </div>
+      ) : null}
       <ErrorBox error={error} />
 
       <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <Stat label="Quizzes" value={data.quizzes.length} />
         <Stat label="Open now" value={data.quizzes.filter((q) => q.status === 'open').length} />
-        <Stat label="Drafts" value={data.quizzes.filter((q) => q.status === 'draft').length} />
+        <Stat label="Waiting for review" value={reviewTotal} />
         <Stat label="Students in class" value={data.members} />
       </div>
 
-      <label className="row" style={{ gap: 8, marginBottom: 12, cursor: 'pointer', fontSize: 13 }}>
-        <input type="checkbox" style={{ width: 'auto' }} checked={showEmpty} onChange={(e) => setShowEmpty(e.target.checked)} />
-        <span>Show topics with no quiz yet</span>
-      </label>
-
-      {visible.length === 0 ? (
-        <div className="card">
-          <Empty>No quizzes yet. Pick a topic with “New quiz” to write the first one.</Empty>
-        </div>
+      {topics.length === 0 ? (
+        <div className="card"><Empty>No quizzes yet. Use “New quiz” to generate the first one.</Empty></div>
       ) : (
-        visible.map((g) => (
-          <div className="card" key={g.slug} style={{ marginBottom: 12 }}>
-            <div className="row between" style={{ marginBottom: g.quizzes.length ? 10 : 0 }}>
-              <h3 style={{ margin: 0 }}>{g.name}</h3>
-              <Link className="btn sm ghost" to={`/classes/${id}/quizzes/new?topic=${g.slug}`}>+ Quiz on {g.name}</Link>
+        topics.map((t) => (
+          <div className="card" key={t.slug} style={{ marginBottom: 12 }}>
+            <div className="row between" style={{ marginBottom: 10 }}>
+              <h3 style={{ margin: 0 }}>{t.name}</h3>
+              <Link className="btn sm ghost" to={`/classes/${id}/quizzes/new?topic=${t.slug}`}>+ Quiz on {t.name}</Link>
             </div>
-            {g.quizzes.length === 0 ? (
-              <div style={{ color: 'var(--text-faint)', fontSize: 12.5 }}>No quiz on this topic yet.</div>
-            ) : (
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr><th>Quiz</th><th>Status</th><th>Questions</th><th>Due</th><th>Submitted</th><th>Average</th><th /></tr>
-                  </thead>
-                  <tbody>
-                    {g.quizzes.map((q) => (
-                      <tr key={q.id}>
-                        <td><Link to={`/classes/${id}/quizzes/${q.id}`}>{q.title}</Link></td>
-                        <td><Pill tone={STATUS_TONE[q.status]}>{STATUS_TEXT[q.status]}</Pill></td>
-                        <td>{q.questionCount}{q.timeLimitMinutes ? <span style={{ color: 'var(--text-faint)' }}> · {q.timeLimitMinutes} min</span> : null}</td>
-                        <td>{q.dueAt ? fmtDateTime(q.dueAt) : <span style={{ color: 'var(--text-faint)' }}>none</span>}</td>
-                        <td>{q.submitted} / {data.members}</td>
-                        <td>{q.averagePercent == null ? '—' : `${q.averagePercent}%`}</td>
-                        <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
-                          <Link className="btn sm ghost" to={`/classes/${id}/quizzes/${q.id}`}>Results</Link>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+            <div className="table-scroll">
+              <table>
+                <thead><tr><th>Quiz</th><th>Status</th><th>Questions</th><th>Due</th><th>Submitted</th><th>To review</th><th>Average</th><th /></tr></thead>
+                <tbody>
+                  {data.quizzes.filter((q) => q.topic === t.slug).map((q) => (
+                    <tr key={q.id}>
+                      <td><Link to={`/classes/${id}/quizzes/${q.id}`}>{q.title}</Link></td>
+                      <td><Pill tone={STATUS_TONE[q.status]}>{q.status}</Pill></td>
+                      <td>{q.questionCount}{q.timeLimitMinutes ? <span style={{ color: 'var(--text-faint)' }}> · {q.timeLimitMinutes} min</span> : null}</td>
+                      <td>{q.dueAt ? fmtDateTime(q.dueAt) : <span style={{ color: 'var(--text-faint)' }}>none</span>}</td>
+                      <td>{q.submitted} / {data.members}</td>
+                      <td>{q.needsReview ? <Pill tone="warn">{q.needsReview}</Pill> : '—'}</td>
+                      <td>{q.averagePercent == null ? '—' : `${q.averagePercent}%`}</td>
+                      <td style={{ textAlign: 'right' }}><Link className="btn sm ghost" to={`/classes/${id}/quizzes/${q.id}`}>Results</Link></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         ))
       )}
@@ -138,42 +173,23 @@ export function ClassQuizList() {
   );
 }
 
-function NewQuizButton({ classId, topics }) {
-  const navigate = useNavigate();
-  const [topic, setTopic] = useState('');
-  return (
-    <div className="row" style={{ gap: 8 }}>
-      <select value={topic} onChange={(e) => setTopic(e.target.value)} style={{ width: 'auto' }} aria-label="Topic for the new quiz">
-        <option value="">Choose a topic…</option>
-        {topics.map((t) => <option key={t.slug} value={t.slug}>{t.name}</option>)}
-      </select>
-      <button className="primary" disabled={!topic} onClick={() => navigate(`/classes/${classId}/quizzes/new?topic=${topic}`)}>
-        New quiz
-      </button>
-    </div>
-  );
-}
-
-/** Compact card on the class dashboard that leads to the quiz list. */
 export function ClassQuizzesCard({ classId }) {
   const [data, setData] = useState(null);
-  useEffect(() => {
-    api(`/classes/${classId}/quizzes`).then(setData).catch(() => {});
-  }, [classId]);
-
-  const open = data?.quizzes.filter((q) => q.status === 'open') ?? [];
+  useEffect(() => { api(`/classes/${classId}/quizzes`).then(setData).catch(() => {}); }, [classId]);
+  const open = data?.quizzes.filter((q) => q.status === 'open').length ?? 0;
+  const review = data?.quizzes.reduce((s, q) => s + q.needsReview, 0) ?? 0;
   return (
     <div className="card" style={{ marginBottom: 14 }}>
       <div className="row between">
         <div>
-          <h3 style={{ margin: 0 }}>Topic quizzes (MCQ)</h3>
+          <h3 style={{ margin: 0 }}>Topic quizzes (AI-written, AI-marked)</h3>
           <div className="card-sub" style={{ margin: '4px 0 0' }}>
-            {data
-              ? `${data.quizzes.length} quiz${data.quizzes.length === 1 ? '' : 'zes'} across ${new Set(data.quizzes.map((q) => q.topic)).size} topic${new Set(data.quizzes.map((q) => q.topic)).size === 1 ? '' : 's'} · ${open.length} open now`
-              : 'Write a multiple-choice quiz under any DSA topic for the whole class.'}
+            {data ? `${data.quizzes.length} quiz${data.quizzes.length === 1 ? '' : 'zes'} · ${open} open now${review ? ` · ${review} answer${review === 1 ? '' : 's'} to review` : ''}`
+              : 'Descriptive questions on any DSA topic, written and marked by AI models.'}
           </div>
         </div>
         <div className="row">
+          {review ? <Link className="btn sm" to="/faculty/review">Review ({review})</Link> : null}
           <Link className="btn sm" to={`/classes/${classId}/quizzes`}>Manage quizzes</Link>
           <Link className="btn sm primary" to={`/classes/${classId}/quizzes/new`}>New quiz</Link>
         </div>
@@ -183,10 +199,8 @@ export function ClassQuizzesCard({ classId }) {
 }
 
 /* ==================================================================== *
- * Faculty: write or edit a quiz
+ * Faculty: generate and edit a quiz
  * ==================================================================== */
-
-const blankQuestion = () => ({ prompt: '', codeSnippet: '', options: ['', '', '', ''], correctIndex: 0, explanation: '', points: 1 });
 
 export function QuizEditor() {
   const { id, quizId } = useParams();
@@ -194,43 +208,29 @@ export function QuizEditor() {
   const navigate = useNavigate();
   const editing = Boolean(quizId);
 
-  const [topics, setTopics] = useState(null);
+  const [meta, setMeta] = useState(null);
   const [form, setForm] = useState({
-    topic: params.get('topic') ?? '',
-    title: '',
-    description: '',
-    dueAt: '',
-    timeLimitMinutes: '',
-    questions: [blankQuestion()],
+    topic: params.get('topic') ?? '', title: '', description: '', difficulty: 'medium', notes: '',
+    dueAt: '', timeLimitMinutes: '', reviewThreshold: 3, generatorModel: null, questions: [],
   });
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(null); // 'generate' | 'save' | ordinal being regenerated
   const [loaded, setLoaded] = useState(!editing);
 
   useEffect(() => {
-    api(`/classes/${id}/quizzes`).then((r) => setTopics(r.topics)).catch((e) => setError(e.message));
+    api(`/classes/${id}/quizzes`).then(setMeta).catch((e) => setError(e.message));
     if (!editing) return;
     api(`/classes/${id}/quizzes/${quizId}`)
       .then((r) => {
-        const s = r.results.summary;
-        setLocked(s.submitted + s.inProgress > 0);
-        setForm({
-          topic: r.quiz.topic,
-          title: r.quiz.title,
-          description: r.quiz.description ?? '',
-          dueAt: toLocalInput(r.quiz.dueAt),
-          timeLimitMinutes: r.quiz.timeLimitMinutes ?? '',
-          storedStatus: r.quiz.storedStatus,
-          questions: r.questions.map((q) => ({
-            prompt: q.prompt,
-            codeSnippet: q.codeSnippet ?? '',
-            options: q.options,
-            correctIndex: q.correctIndex,
-            explanation: q.explanation ?? '',
-            points: q.points,
-          })),
-        });
+        setLocked(r.results.summary.submitted + r.results.summary.inProgress > 0);
+        setForm((f) => ({
+          ...f,
+          topic: r.quiz.topic, title: r.quiz.title, description: r.quiz.description ?? '',
+          dueAt: toLocalInput(r.quiz.dueAt), timeLimitMinutes: r.quiz.timeLimitMinutes ?? '',
+          reviewThreshold: r.quiz.reviewThreshold, generatorModel: r.quiz.generatorModel, storedStatus: r.quiz.storedStatus,
+          questions: r.questions.map((q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: q.keyPoints.join('\n'), marks: q.marks })),
+        }));
         setLoaded(true);
       })
       .catch((e) => setError(e.message));
@@ -238,54 +238,52 @@ export function QuizEditor() {
 
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
   const setQ = (i, patch) => setForm((f) => ({ ...f, questions: f.questions.map((q, j) => (j === i ? { ...q, ...patch } : q)) }));
-  const moveQ = (i, d) => setForm((f) => {
-    const qs = [...f.questions];
-    const j = i + d;
-    if (j < 0 || j >= qs.length) return f;
-    [qs[i], qs[j]] = [qs[j], qs[i]];
-    return { ...f, questions: qs };
-  });
-  const removeQ = (i) => setForm((f) => ({ ...f, questions: f.questions.filter((_, j) => j !== i) }));
-  const setOption = (i, k, value) => setQ(i, { options: form.questions[i].options.map((o, j) => (j === k ? value : o)) });
-  const addOption = (i) => setQ(i, { options: [...form.questions[i].options, ''] });
-  const removeOption = (i, k) => {
-    const q = form.questions[i];
-    const options = q.options.filter((_, j) => j !== k);
-    const correctIndex = q.correctIndex === k ? 0 : q.correctIndex > k ? q.correctIndex - 1 : q.correctIndex;
-    setQ(i, { options, correctIndex });
+  const toForm = (q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: (q.keyPoints ?? []).join('\n'), marks: q.marks ?? 10 });
+  const topicName = meta?.topics.find((t) => t.slug === form.topic)?.name ?? '';
+
+  const generate = async () => {
+    setBusy('generate');
+    setError(null);
+    try {
+      const r = await api(`/classes/${id}/quizzes/generate`, {
+        method: 'POST', body: { topic: form.topic, difficulty: form.difficulty, notes: form.notes, count: 5 },
+      });
+      set({ questions: r.questions.map(toForm), generatorModel: r.model, title: form.title || `${topicName} — descriptive quiz` });
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(null);
+    }
   };
 
-  /** Problems the server would reject, said in the editor's own terms. */
-  const problems = useMemo(() => {
-    const out = [];
-    if (!form.topic) out.push('Choose a topic.');
-    if (!form.title.trim()) out.push('Give the quiz a title.');
-    form.questions.forEach((q, i) => {
-      if (!q.prompt.trim()) out.push(`Question ${i + 1} has no question text.`);
-      const opts = q.options.map((o) => o.trim());
-      if (opts.some((o) => !o)) out.push(`Question ${i + 1} has an empty option.`);
-      if (new Set(opts.map((o) => o.toLowerCase())).size !== opts.length) out.push(`Question ${i + 1} has two identical options.`);
-    });
-    return out;
-  }, [form]);
+  const regenerateOne = async (i) => {
+    setBusy(i);
+    setError(null);
+    try {
+      const r = await api(`/classes/${id}/quizzes/generate`, {
+        method: 'POST',
+        body: { topic: form.topic, difficulty: form.difficulty, notes: form.notes, count: 1, avoid: form.questions.map((q) => q.prompt) },
+      });
+      setQ(i, toForm(r.questions[0]));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setBusy(null);
+    }
+  };
 
   const save = async (status) => {
-    setBusy(true);
+    setBusy('save');
     setError(null);
     const body = {
-      topic: form.topic,
-      title: form.title.trim(),
-      description: form.description,
-      status,
+      topic: form.topic, title: form.title.trim(), description: form.description, status,
       dueAt: fromLocalInput(form.dueAt),
       timeLimitMinutes: form.timeLimitMinutes === '' ? null : Number(form.timeLimitMinutes),
+      reviewThreshold: Number(form.reviewThreshold),
+      generatorModel: form.generatorModel,
       questions: form.questions.map((q) => ({
-        prompt: q.prompt.trim(),
-        codeSnippet: q.codeSnippet.trim() ? q.codeSnippet : null,
-        options: q.options.map((o) => o.trim()),
-        correctIndex: q.correctIndex,
-        explanation: q.explanation,
-        points: Number(q.points) || 1,
+        prompt: q.prompt.trim(), modelAnswer: q.modelAnswer.trim(),
+        keyPoints: q.keyPoints.split('\n').map((k) => k.trim()).filter(Boolean), marks: Number(q.marks) || 10,
       })),
     };
     try {
@@ -295,38 +293,46 @@ export function QuizEditor() {
       navigate(`/classes/${id}/quizzes/${r.quiz.id}`);
     } catch (e) {
       setError(e.message);
-      setBusy(false);
+      setBusy(null);
     }
   };
 
-  if (!loaded || !topics) return <div className="page">{error ? <ErrorBox error={error} /> : <Loading rows={5} />}</div>;
-
+  if (!loaded || !meta) return <div className="page">{error ? <ErrorBox error={error} /> : <Loading rows={5} />}</div>;
   if (locked) {
     return (
       <div className="page" style={{ maxWidth: 760 }}>
         <div className="card" role="alert">
           <h3>This quiz can no longer be edited</h3>
-          <div className="card-sub">
-            Students have already started it, so changing its questions would make their marks inconsistent. You can still
-            change its due date or status, or close it, from the results page.
-          </div>
+          <div className="card-sub">Students have already started it. You can still change its due date, review threshold or status from the results page.</div>
           <Link className="btn sm primary" to={`/classes/${id}/quizzes/${quizId}`}>Go to results</Link>
         </div>
       </div>
     );
   }
 
-  const totalPoints = form.questions.reduce((s, q) => s + (Number(q.points) || 1), 0);
+  const problems = [];
+  if (!form.topic) problems.push('Choose a topic.');
+  if (!form.title.trim()) problems.push('Give the quiz a title.');
+  if (form.questions.length === 0) problems.push('Generate the questions first.');
+  form.questions.forEach((q, i) => {
+    if (q.prompt.trim().length < 5) problems.push(`Question ${i + 1} is empty.`);
+    if (q.modelAnswer.trim().length < 5) problems.push(`Question ${i + 1} needs a model answer: the grading models mark against it.`);
+  });
+  const total = form.questions.reduce((s, q) => s + (Number(q.marks) || 0), 0);
 
   return (
-    <div className="page" style={{ maxWidth: 900 }}>
+    <div className="page" style={{ maxWidth: 920 }}>
       <div className="page-head">
-        <div style={{ fontSize: 12.5, marginBottom: 4 }}>
-          <Link to={editing ? `/classes/${id}/quizzes/${quizId}` : `/classes/${id}/quizzes`}>← {editing ? 'Quiz results' : 'Topic quizzes'}</Link>
-        </div>
+        <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to={editing ? `/classes/${id}/quizzes/${quizId}` : `/classes/${id}/quizzes`}>← {editing ? 'Quiz results' : 'Topic quizzes'}</Link></div>
         <h1>{editing ? 'Edit quiz' : 'New quiz'}</h1>
-        <p>Single-answer multiple choice. Mark the correct option of each question with its radio button.</p>
+        <p>
+          The question model is <span className="mono">{shortModel(meta.ai.models.generator)}</span>; answers are marked by{' '}
+          <span className="mono">{shortModel(meta.ai.models.graderA)}</span> and <span className="mono">{shortModel(meta.ai.models.graderB)}</span>.
+          Check every question and model answer before opening the quiz: the graders mark against the model answer and key points.
+        </p>
       </div>
+
+      {!meta.ai.configured ? <div className="alert warn" style={{ marginBottom: 14 }}>AI models are not configured on this server, so generation will fail.</div> : null}
 
       <div className="card" style={{ marginBottom: 14 }}>
         <div className="grid cols-2">
@@ -334,107 +340,105 @@ export function QuizEditor() {
             <label htmlFor="qz-topic">DSA topic</label>
             <select id="qz-topic" value={form.topic} onChange={(e) => set({ topic: e.target.value })}>
               <option value="">Choose a topic…</option>
-              {topics.map((t) => <option key={t.slug} value={t.slug}>{t.name}</option>)}
+              {meta.topics.map((t) => <option key={t.slug} value={t.slug}>{t.name}</option>)}
             </select>
           </div>
           <div className="field">
-            <label htmlFor="qz-title">Title</label>
-            <input id="qz-title" value={form.title} maxLength={120} placeholder="e.g. Arrays — Quiz 1" onChange={(e) => set({ title: e.target.value })} />
+            <label htmlFor="qz-diff">Level</label>
+            <select id="qz-diff" value={form.difficulty} onChange={(e) => set({ difficulty: e.target.value })}>
+              <option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option>
+            </select>
           </div>
         </div>
         <div className="field">
-          <label htmlFor="qz-desc">Instructions for students (optional)</label>
-          <textarea id="qz-desc" rows={2} maxLength={2000} value={form.description} onChange={(e) => set({ description: e.target.value })} />
+          <label htmlFor="qz-notes">Notes for the question model (optional), e.g. “focus on AVL rotations”</label>
+          <input id="qz-notes" value={form.notes} maxLength={500} onChange={(e) => set({ notes: e.target.value })} />
         </div>
-        <div className="grid cols-2">
-          <div className="field" style={{ margin: 0 }}>
-            <label htmlFor="qz-due">Due (optional) — the quiz closes automatically at this time</label>
-            <input id="qz-due" type="datetime-local" value={form.dueAt} onChange={(e) => set({ dueAt: e.target.value })} />
-          </div>
-          <div className="field" style={{ margin: 0 }}>
-            <label htmlFor="qz-limit">Time limit in minutes (optional) — counted from when each student starts</label>
-            <input id="qz-limit" type="number" min={1} max={300} value={form.timeLimitMinutes} onChange={(e) => set({ timeLimitMinutes: e.target.value })} />
-          </div>
-        </div>
+        <button className="primary" disabled={!form.topic || busy != null} onClick={generate}>
+          {busy === 'generate' ? <span className="spin" /> : null} {form.questions.length ? 'Regenerate all 5 questions' : 'Generate 5 questions'}
+        </button>
+        {busy === 'generate' ? <span style={{ marginLeft: 10, color: 'var(--text-faint)', fontSize: 12.5 }}>The model is writing… this can take up to a minute.</span> : null}
       </div>
+
+      <ErrorBox error={error} />
 
       {form.questions.map((q, i) => (
         <div className="card" key={i} style={{ marginBottom: 12 }}>
           <div className="row between" style={{ marginBottom: 8 }}>
             <h3 style={{ margin: 0 }}>Question {i + 1}</h3>
             <div className="row" style={{ gap: 6 }}>
-              <label style={{ fontSize: 12, color: 'var(--text-faint)' }} htmlFor={`qz-pts-${i}`}>Marks</label>
-              <input id={`qz-pts-${i}`} type="number" min={1} max={10} value={q.points} onChange={(e) => setQ(i, { points: e.target.value })} style={{ width: 60 }} />
-              <button className="sm ghost" onClick={() => moveQ(i, -1)} disabled={i === 0} aria-label={`Move question ${i + 1} up`}>↑</button>
-              <button className="sm ghost" onClick={() => moveQ(i, 1)} disabled={i === form.questions.length - 1} aria-label={`Move question ${i + 1} down`}>↓</button>
-              <button className="sm ghost" onClick={() => removeQ(i)} disabled={form.questions.length === 1}>Remove</button>
+              <label htmlFor={`qz-m-${i}`} style={{ fontSize: 12, color: 'var(--text-faint)' }}>Marks</label>
+              <input id={`qz-m-${i}`} type="number" min={1} max={100} value={q.marks} onChange={(e) => setQ(i, { marks: e.target.value })} style={{ width: 64 }} />
+              <button className="sm ghost" disabled={busy != null} onClick={() => regenerateOne(i)}>
+                {busy === i ? <span className="spin" /> : null} Regenerate
+              </button>
+              <button className="sm ghost" disabled={form.questions.length === 1} onClick={() => set({ questions: form.questions.filter((_, j) => j !== i) })}>Remove</button>
             </div>
           </div>
           <div className="field">
-            <label htmlFor={`qz-prompt-${i}`}>Question</label>
-            <textarea id={`qz-prompt-${i}`} rows={2} maxLength={2000} value={q.prompt} onChange={(e) => setQ(i, { prompt: e.target.value })} />
+            <label htmlFor={`qz-p-${i}`}>Question</label>
+            <textarea id={`qz-p-${i}`} rows={2} value={q.prompt} onChange={(e) => setQ(i, { prompt: e.target.value })} />
           </div>
-          <details style={{ marginBottom: 10 }} open={Boolean(q.codeSnippet)}>
-            <summary style={{ cursor: 'pointer', color: 'var(--text-dim)', fontSize: 12.5 }}>Code snippet (optional)</summary>
-            <textarea className="mono" rows={5} maxLength={4000} spellCheck={false} value={q.codeSnippet} onChange={(e) => setQ(i, { codeSnippet: e.target.value })} style={{ marginTop: 6 }} />
-          </details>
-          <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
-            <legend style={{ fontSize: 12.5, color: 'var(--text-dim)', marginBottom: 6 }}>Options — select the correct one</legend>
-            {q.options.map((o, k) => (
-              <div className="row" key={k} style={{ gap: 8, marginBottom: 6 }}>
-                <input
-                  type="radio"
-                  name={`qz-correct-${i}`}
-                  checked={q.correctIndex === k}
-                  onChange={() => setQ(i, { correctIndex: k })}
-                  style={{ width: 'auto' }}
-                  aria-label={`Option ${LETTERS[k]} is correct`}
-                />
-                <span className="mono" style={{ width: 16 }}>{LETTERS[k]}</span>
-                <input value={o} maxLength={500} onChange={(e) => setOption(i, k, e.target.value)} style={{ flex: 1 }} aria-label={`Option ${LETTERS[k]}`} />
-                <button className="sm ghost" onClick={() => removeOption(i, k)} disabled={q.options.length <= 2} aria-label={`Remove option ${LETTERS[k]}`}>✕</button>
-              </div>
-            ))}
-            {q.options.length < 6 ? <button className="sm ghost" onClick={() => addOption(i)}>+ Add option</button> : null}
-          </fieldset>
-          <div className="field" style={{ marginTop: 10, marginBottom: 0 }}>
-            <label htmlFor={`qz-why-${i}`}>Explanation shown after the quiz closes (optional)</label>
-            <textarea id={`qz-why-${i}`} rows={2} maxLength={2000} value={q.explanation} onChange={(e) => setQ(i, { explanation: e.target.value })} />
+          <div className="field">
+            <label htmlFor={`qz-a-${i}`}>Model answer (students see it after the quiz closes)</label>
+            <textarea id={`qz-a-${i}`} rows={4} value={q.modelAnswer} onChange={(e) => setQ(i, { modelAnswer: e.target.value })} />
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor={`qz-k-${i}`}>Key points the markers look for (one per line)</label>
+            <textarea id={`qz-k-${i}`} rows={3} value={q.keyPoints} onChange={(e) => setQ(i, { keyPoints: e.target.value })} />
           </div>
         </div>
       ))}
 
-      <button onClick={() => setForm((f) => ({ ...f, questions: [...f.questions, blankQuestion()] }))} style={{ marginBottom: 14 }}>
-        + Add question
-      </button>
-
-      <div className="card" style={{ position: 'sticky', bottom: 0 }}>
-        <ErrorBox error={error} />
-        {problems.length ? (
-          <ul style={{ margin: '0 0 10px', paddingLeft: 18, fontSize: 12.5, color: 'var(--warn)' }}>
-            {problems.slice(0, 5).map((p) => <li key={p}>{p}</li>)}
-          </ul>
-        ) : null}
-        <div className="row between">
-          <span style={{ color: 'var(--text-faint)', fontSize: 12.5 }}>
-            {form.questions.length} question{form.questions.length === 1 ? '' : 's'} · {totalPoints} mark{totalPoints === 1 ? '' : 's'}
-          </span>
-          <div className="row">
-            <button onClick={() => save('draft')} disabled={busy || problems.length > 0}>
-              {busy ? <span className="spin" /> : null} Save as draft
-            </button>
-            <button className="primary" onClick={() => save('open')} disabled={busy || problems.length > 0}>
-              {busy ? <span className="spin" /> : null} {editing && form.storedStatus === 'open' ? 'Save' : 'Save and open to class'}
-            </button>
+      {form.questions.length ? (
+        <div className="card" style={{ marginBottom: 14 }}>
+          <div className="grid cols-2">
+            <div className="field">
+              <label htmlFor="qz-title">Title</label>
+              <input id="qz-title" value={form.title} maxLength={120} onChange={(e) => set({ title: e.target.value })} />
+            </div>
+            <div className="field">
+              <label htmlFor="qz-th">Send to faculty review when the two models differ by more than (marks)</label>
+              <input id="qz-th" type="number" min={0} max={100} step={0.5} value={form.reviewThreshold} onChange={(e) => set({ reviewThreshold: e.target.value })} />
+            </div>
+          </div>
+          <div className="field">
+            <label htmlFor="qz-desc">Instructions for students (optional)</label>
+            <textarea id="qz-desc" rows={2} value={form.description} onChange={(e) => set({ description: e.target.value })} />
+          </div>
+          <div className="grid cols-2">
+            <div className="field" style={{ margin: 0 }}>
+              <label htmlFor="qz-due">Due (optional): closes automatically</label>
+              <input id="qz-due" type="datetime-local" value={form.dueAt} onChange={(e) => set({ dueAt: e.target.value })} />
+            </div>
+            <div className="field" style={{ margin: 0 }}>
+              <label htmlFor="qz-lim">Time limit in minutes (optional), from when each student starts</label>
+              <input id="qz-lim" type="number" min={1} max={300} value={form.timeLimitMinutes} onChange={(e) => set({ timeLimitMinutes: e.target.value })} />
+            </div>
           </div>
         </div>
-      </div>
+      ) : null}
+
+      {form.questions.length ? (
+        <div className="card" style={{ position: 'sticky', bottom: 0 }}>
+          {problems.length ? <ul style={{ margin: '0 0 10px', paddingLeft: 18, fontSize: 12.5, color: 'var(--warn)' }}>{problems.slice(0, 4).map((p) => <li key={p}>{p}</li>)}</ul> : null}
+          <div className="row between">
+            <span style={{ color: 'var(--text-faint)', fontSize: 12.5 }}>{form.questions.length} questions · {total} marks</span>
+            <div className="row">
+              <button onClick={() => save('draft')} disabled={busy != null || problems.length > 0}>Save as draft</button>
+              <button className="primary" onClick={() => save('open')} disabled={busy != null || problems.length > 0}>
+                {busy === 'save' ? <span className="spin" /> : null} {editing && form.storedStatus === 'open' ? 'Save' : 'Save and open to class'}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
 /* ==================================================================== *
- * Faculty: one quiz — controls, per-student marks, per-question breakdown
+ * Faculty: one quiz's results
  * ==================================================================== */
 
 export function QuizResults() {
@@ -444,23 +448,22 @@ export function QuizResults() {
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [due, setDue] = useState('');
+  const [threshold, setThreshold] = useState('');
   const [tab, setTab] = useState('students');
+  const [openStudent, setOpenStudent] = useState(null);
 
   const load = () => {
-    setError(null);
     api(`/classes/${id}/quizzes/${quizId}`)
-      .then((r) => { setData(r); setDue(toLocalInput(r.quiz.dueAt)); })
+      .then((r) => { setData(r); setDue(toLocalInput(r.quiz.dueAt)); setThreshold(String(r.quiz.reviewThreshold)); })
       .catch((e) => setError(e.message));
   };
   useEffect(load, [id, quizId]);
-
-  // Keep the tally fresh while the quiz is open.
   useEffect(() => {
-    if (data?.quiz.status !== 'open') return undefined;
-    const t = setInterval(load, 15_000);
+    if (!data || (data.quiz.status !== 'open' && !data.results.summary.beingMarked)) return undefined;
+    const t = setInterval(load, 8000);
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data?.quiz.status]);
+  }, [data?.quiz.status, data?.results.summary.beingMarked]);
 
   if (error && !data) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
   if (!data) return <div className="page"><Loading rows={5} /></div>;
@@ -473,82 +476,47 @@ export function QuizResults() {
     if (confirmText && !window.confirm(confirmText)) return;
     setBusy(true);
     setError(null);
-    try {
-      await api(`/classes/${id}/quizzes/${quizId}`, { method: 'PATCH', body });
-      load();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+    try { await api(`/classes/${id}/quizzes/${quizId}`, { method: 'PATCH', body }); load(); } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
-
   const remove = async () => {
-    if (!window.confirm(`Delete "${quiz.title}"${s.submitted ? ` and the ${s.submitted} submission${s.submitted === 1 ? '' : 's'} to it` : ''}? This cannot be undone.`)) return;
-    try {
-      await api(`/classes/${id}/quizzes/${quizId}`, { method: 'DELETE' });
-      navigate(`/classes/${id}/quizzes`);
-    } catch (e) {
-      setError(e.message);
-    }
+    if (!window.confirm(`Delete "${quiz.title}" and every answer to it? This cannot be undone.`)) return;
+    try { await api(`/classes/${id}/quizzes/${quizId}`, { method: 'DELETE' }); navigate(`/classes/${id}/quizzes`); } catch (e) { setError(e.message); }
   };
-
-  const exportCsv = async () => {
-    try {
-      await downloadFile(`/classes/${id}/quizzes/${quizId}/results.csv`, `${quiz.title.replace(/[^a-z0-9]+/gi, '-')}.csv`);
-    } catch (e) {
-      setError(e.message);
-    }
-  };
-
+  const exportCsv = () => downloadFile(`/classes/${id}/quizzes/${quizId}/results.csv`, `${quiz.title.replace(/[^a-z0-9]+/gi, '-')}.csv`).catch((e) => setError(e.message));
   const reopenBody = quiz.dueAt && new Date(quiz.dueAt) < new Date() ? { status: 'open', dueAt: null } : { status: 'open' };
 
   return (
-    <div className="page" style={{ maxWidth: 1080 }}>
+    <div className="page" style={{ maxWidth: 1100 }}>
       <div className="page-head row between" style={{ alignItems: 'flex-start' }}>
         <div>
           <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to={`/classes/${id}/quizzes`}>← Topic quizzes · {data.class.name}</Link></div>
           <h1>{quiz.title}</h1>
           <p>
-            <Pill>{quiz.topicName}</Pill>{' '}
-            <Pill tone={STATUS_TONE[quiz.status]}>{STATUS_TEXT[quiz.status]}</Pill>{' '}
-            {questions.length} questions · {s.maxScore} marks
-            {quiz.timeLimitMinutes ? ` · ${quiz.timeLimitMinutes} min limit` : ''}
-            {quiz.dueAt ? ` · due ${fmtDateTime(quiz.dueAt)}` : ''}
+            <Pill>{quiz.topicName}</Pill> <Pill tone={STATUS_TONE[quiz.status]}>{quiz.status}</Pill>{' '}
+            {questions.length} questions · {s.maxScore} marks · review when models differ by more than {quiz.reviewThreshold}
+            {quiz.timeLimitMinutes ? ` · ${quiz.timeLimitMinutes} min limit` : ''}{quiz.dueAt ? ` · due ${fmtDateTime(quiz.dueAt)}` : ''}
           </p>
         </div>
         <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-          {quiz.status === 'draft' ? (
-            <button className="primary" disabled={busy} onClick={() => patch({ status: 'open' })}>Open to class</button>
-          ) : null}
-          {quiz.status === 'open' ? (
-            <button disabled={busy} onClick={() => patch({ status: 'closed' }, 'Close the quiz now? Students who have not submitted will no longer be able to, and everyone who has will see the correct answers.')}>
-              Close now
-            </button>
-          ) : null}
-          {quiz.status === 'closed' ? (
-            <button disabled={busy} onClick={() => patch(reopenBody, reopenBody.dueAt === null ? 'The due time has passed, so reopening also removes it. Reopen?' : null)}>
-              Reopen
-            </button>
-          ) : null}
+          {quiz.status === 'draft' ? <button className="primary" disabled={busy} onClick={() => patch({ status: 'open' })}>Open to class</button> : null}
+          {quiz.status === 'open' ? <button disabled={busy} onClick={() => patch({ status: 'closed' }, 'Close the quiz now? Students who have not submitted no longer can, and those who have will see the model answers.')}>Close now</button> : null}
+          {quiz.status === 'closed' ? <button disabled={busy} onClick={() => patch(reopenBody)}>Reopen</button> : null}
           {!started ? <Link className="btn" to={`/classes/${id}/quizzes/${quizId}/edit`}>Edit questions</Link> : null}
+          {s.needsReview ? <Link className="btn" to="/faculty/review">Review ({s.needsReview})</Link> : null}
           <button onClick={exportCsv}>Export CSV</button>
           <button className="ghost" onClick={remove}>Delete</button>
         </div>
       </div>
 
       <ErrorBox error={error} />
-
-      {quiz.status === 'draft' ? (
-        <div className="alert info" style={{ marginBottom: 14 }}>This quiz is a draft. Students cannot see it until you open it.</div>
-      ) : null}
+      {quiz.status === 'draft' ? <div className="alert info" style={{ marginBottom: 14 }}>This quiz is a draft. Students can't see it until you open it.</div> : null}
 
       <div className="grid cols-5" style={{ marginBottom: 14 }}>
-        <Stat label="Students" value={s.members} />
-        <Stat label="Submitted" value={s.submitted} />
-        <Stat label="In progress" value={s.inProgress} />
+        <Stat label="Submitted" value={`${s.submitted} / ${s.members}`} />
+        <Stat label="Being marked" value={s.beingMarked} />
+        <Stat label="Answers to review" value={s.needsReview} />
         <Stat label="Not started" value={s.notStarted} />
-        <Stat label="Average" value={s.averagePercent == null ? '—' : `${s.averagePercent}%`} />
+        <Stat label="Average (fully marked)" value={s.averagePercent == null ? '—' : `${s.averagePercent}%`} />
       </div>
 
       <div className="card" style={{ marginBottom: 14 }}>
@@ -558,74 +526,31 @@ export function QuizResults() {
             <input id="qr-due" type="datetime-local" value={due} onChange={(e) => setDue(e.target.value)} />
           </div>
           <button className="sm" disabled={busy || due === toLocalInput(quiz.dueAt)} onClick={() => patch({ dueAt: fromLocalInput(due) })}>Save due date</button>
-          {quiz.dueAt ? <button className="sm ghost" disabled={busy} onClick={() => patch({ dueAt: null })}>Remove due date</button> : null}
+          <div className="field" style={{ margin: '0 0 0 18px' }}>
+            <label htmlFor="qr-th">Review when models differ by more than</label>
+            <input id="qr-th" type="number" min={0} step={0.5} value={threshold} onChange={(e) => setThreshold(e.target.value)} style={{ width: 90 }} />
+          </div>
+          <button className="sm" disabled={busy || Number(threshold) === quiz.reviewThreshold} onClick={() => patch({ reviewThreshold: Number(threshold) })}>Apply threshold</button>
         </div>
       </div>
 
       <div className="row" style={{ gap: 6, marginBottom: 10 }} role="tablist">
         {[['students', 'Students'], ['questions', 'Questions']].map(([k, label]) => (
-          <button key={k} role="tab" aria-selected={tab === k} className={`sm ${tab === k ? 'primary' : 'ghost'}`} onClick={() => setTab(k)}>
-            {label}
-          </button>
+          <button key={k} role="tab" aria-selected={tab === k} className={`sm ${tab === k ? 'primary' : 'ghost'}`} onClick={() => setTab(k)}>{label}</button>
         ))}
       </div>
 
       {tab === 'students' ? (
         <div className="card">
-          {results.students.length === 0 ? (
-            <Empty>No students in this class yet.</Empty>
-          ) : (
+          {results.students.length === 0 ? <Empty>No students in this class yet.</Empty> : (
             <div className="table-scroll">
               <table>
-                <thead>
-                  <tr><th>Student</th><th>Status</th><th>Score</th><th>Submitted</th><th>Answers</th></tr>
-                </thead>
+                <thead><tr><th>Student</th><th>Status</th><th>Marking</th><th>Score</th><th>Per question</th><th /></tr></thead>
                 <tbody>
                   {results.students.map((st) => (
-                    <tr key={st.id}>
-                      <td>
-                        <Link to={`/classes/${id}/students/${st.id}`}>{st.name}</Link>
-                        <div style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{st.rollNo ? `${st.rollNo} · ` : ''}{st.email}</div>
-                      </td>
-                      <td>
-                        <Pill tone={st.status === 'submitted' ? 'ok' : st.status === 'in_progress' ? 'warn' : ''}>
-                          {st.status.replace('_', ' ')}
-                        </Pill>
-                      </td>
-                      <td style={{ minWidth: 110 }}>
-                        {st.status === 'submitted' ? (
-                          <>
-                            <div style={{ fontSize: 12 }}>{st.score} / {st.maxScore} ({st.percent}%)</div>
-                            <Meter value={st.percent} />
-                          </>
-                        ) : '—'}
-                      </td>
-                      <td>{st.submittedAt ? fmtDateTime(st.submittedAt) : '—'}</td>
-                      <td>
-                        {st.answers ? (
-                          <div className="row" style={{ gap: 3, flexWrap: 'wrap' }}>
-                            {questions.map((q, i) => {
-                              const a = st.answers[i];
-                              const ok = a === q.correctIndex;
-                              return (
-                                <span
-                                  key={i}
-                                  className="mono"
-                                  title={`Q${i + 1}: ${a == null ? 'skipped' : `answered ${LETTERS[a]}`}${ok ? ' (correct)' : ''}`}
-                                  style={{
-                                    fontSize: 11, padding: '1px 5px', borderRadius: 4,
-                                    background: a == null ? 'var(--bg-elev-2)' : ok ? 'var(--ok-bg)' : 'var(--bad-bg)',
-                                    color: a == null ? 'var(--text-faint)' : ok ? 'var(--ok)' : 'var(--bad)',
-                                  }}
-                                >
-                                  {i + 1}{a == null ? '–' : LETTERS[a]}
-                                </span>
-                              );
-                            })}
-                          </div>
-                        ) : '—'}
-                      </td>
-                    </tr>
+                    <StudentRow key={st.id} st={st} questions={questions} open={openStudent === st.id}
+                      onToggle={() => setOpenStudent(openStudent === st.id ? null : st.id)}
+                      classId={id} quizId={quizId} threshold={quiz.reviewThreshold} onChanged={load} />
                   ))}
                 </tbody>
               </table>
@@ -635,33 +560,17 @@ export function QuizResults() {
       ) : (
         questions.map((q, i) => {
           const pq = results.perQuestion[i];
-          const answered = s.submitted;
           return (
-            <div className="quiz-item" key={i}>
+            <div className="quiz-item" key={q.ordinal}>
               <div className="row" style={{ gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-                <span className="quiz-n">{i + 1}</span>
-                <div style={{ flex: 1, minWidth: 0, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
-                <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.points} mark{q.points === 1 ? '' : 's'}</span>
-                {pq.percentCorrect != null ? <Pill tone={pq.percentCorrect >= 70 ? 'ok' : pq.percentCorrect >= 40 ? 'warn' : 'bad'}>{pq.percentCorrect}% correct</Pill> : null}
+                <span className="quiz-n">{q.ordinal}</span>
+                <div style={{ flex: 1, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
+                <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.marks} marks</span>
+                {pq.averageMarks != null ? <Pill>avg {pq.averageMarks}</Pill> : null}
+                {pq.needsReview ? <Pill tone="warn">{pq.needsReview} to review</Pill> : null}
               </div>
-              {q.codeSnippet ? <pre className="coaching-code">{q.codeSnippet}</pre> : null}
-              {q.options.map((o, k) => {
-                const n = pq.optionCounts[k];
-                const pct = answered ? Math.round((n / answered) * 100) : 0;
-                return (
-                  <div key={k} style={{ marginBottom: 6 }}>
-                    <div className="row between" style={{ fontSize: 13 }}>
-                      <span style={{ fontWeight: k === q.correctIndex ? 650 : 400, color: k === q.correctIndex ? 'var(--ok)' : undefined }}>
-                        {LETTERS[k]}. {o}{k === q.correctIndex ? ' ✓' : ''}
-                      </span>
-                      <span className="mono" style={{ fontSize: 12, color: 'var(--text-faint)' }}>{n} ({pct}%)</span>
-                    </div>
-                    <Meter value={pct} />
-                  </div>
-                );
-              })}
-              {pq.skipped ? <div style={{ fontSize: 12, color: 'var(--text-faint)' }}>{pq.skipped} skipped</div> : null}
-              {q.explanation ? <div className="quiz-why">{q.explanation}</div> : null}
+              <div className="quiz-why" style={{ whiteSpace: 'pre-wrap' }}><strong>Model answer:</strong> {q.modelAnswer}</div>
+              {q.keyPoints.length ? <ul style={{ fontSize: 12.5, color: 'var(--text-dim)', margin: '6px 0 0' }}>{q.keyPoints.map((k) => <li key={k}>{k}</li>)}</ul> : null}
             </div>
           );
         })
@@ -670,28 +579,176 @@ export function QuizResults() {
   );
 }
 
+function StudentRow({ st, questions, open, onToggle, classId, quizId, threshold, onChanged }) {
+  const marking = st.gradingStatus ? MARKING[st.gradingStatus] : null;
+  return (
+    <>
+      <tr>
+        <td>
+          <Link to={`/classes/${classId}/students/${st.id}`}>{st.name}</Link>
+          <div style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{st.srn ? `${st.srn} · ` : ''}{st.email}</div>
+        </td>
+        <td><Pill tone={st.status === 'submitted' ? 'ok' : st.status === 'in_progress' ? 'warn' : ''}>{st.status.replace('_', ' ')}</Pill></td>
+        <td>{marking ? <Pill tone={marking.tone}>{marking.label}{st.needsReview ? ` (${st.needsReview})` : ''}</Pill> : '—'}</td>
+        <td style={{ minWidth: 120 }}>
+          {st.score != null ? (
+            <><div style={{ fontSize: 12 }}>{fmtMarks(st.score)} / {st.maxScore} ({st.percent}%)</div><Meter value={st.percent} /></>
+          ) : st.provisionalScore != null ? (
+            <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>~{fmtMarks(st.provisionalScore)} / {st.maxScore} so far</span>
+          ) : '—'}
+        </td>
+        <td>
+          <div className="row" style={{ gap: 3, flexWrap: 'wrap' }}>
+            {st.perQuestion.map((a) => (
+              <span key={a.ordinal} className="mono" title={`Q${a.ordinal}: ${ANSWER_STATUS[a.status]?.label ?? a.status}`}
+                style={{
+                  fontSize: 11, padding: '1px 5px', borderRadius: 4,
+                  background: a.status === 'needs_review' || a.status === 'error' ? 'var(--warn-bg)' : a.finalScore != null ? 'var(--ok-bg)' : 'var(--bg-elev-2)',
+                  color: a.status === 'needs_review' || a.status === 'error' ? 'var(--warn)' : a.finalScore != null ? 'var(--ok)' : 'var(--text-faint)',
+                }}>
+                Q{a.ordinal}:{a.finalScore != null ? fmtMarks(a.finalScore) : a.status === 'needs_review' ? '?' : '…'}
+              </span>
+            ))}
+          </div>
+        </td>
+        <td style={{ textAlign: 'right' }}>{st.status === 'submitted' ? <button className="sm ghost" onClick={onToggle}>{open ? 'Hide' : 'Answers'}</button> : null}</td>
+      </tr>
+      {open ? (
+        <tr><td colSpan={6} style={{ background: 'var(--bg)' }}>
+          <StudentAnswers classId={classId} quizId={quizId} userId={st.id} questions={questions} threshold={threshold} onChanged={onChanged} />
+        </td></tr>
+      ) : null}
+    </>
+  );
+}
+
+function StudentAnswers({ classId, quizId, userId, threshold, onChanged }) {
+  const [data, setData] = useState(null);
+  const [error, setError] = useState(null);
+  const load = () => { api(`/classes/${classId}/quizzes/${quizId}/students/${userId}`).then(setData).catch((e) => setError(e.message)); };
+  useEffect(() => { load(); }, [classId, quizId, userId]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (error) return <ErrorBox error={error} />;
+  if (!data) return <Loading rows={2} />;
+  return (
+    <div style={{ padding: '8px 4px' }}>
+      {data.questions.map((q) => (
+        <div className="quiz-item" key={q.ordinal}>
+          <div className="row" style={{ gap: 8, alignItems: 'flex-start' }}>
+            <span className="quiz-n">{q.ordinal}</span>
+            <div style={{ flex: 1, fontWeight: 550 }}>{q.prompt}</div>
+          </div>
+          <div style={{ whiteSpace: 'pre-wrap', margin: '8px 0', padding: 10, background: 'var(--bg-elev)', borderRadius: 8, fontSize: 13.5 }}>
+            {q.result?.answer || <span style={{ color: 'var(--text-faint)' }}>(no answer)</span>}
+          </div>
+          <AnswerMarks r={q.result} threshold={threshold} />
+          {q.result ? <ReviewControls answer={q.result} onDone={() => { load(); onChanged(); }} /> : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ReviewControls({ answer, onDone }) {
+  const [score, setScore] = useState(answer.finalScore ?? answer.average ?? '');
+  const [comment, setComment] = useState(answer.reviewComment ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(null);
+  const pending = answer.status === 'queued' || answer.status === 'grading';
+  const save = async () => {
+    setBusy(true); setError(null);
+    try { await api(`/class-quizzes/answers/${answer.id}/review`, { method: 'POST', body: { score: Number(score), comment } }); onDone(); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  const regrade = async () => {
+    setBusy(true); setError(null);
+    try { await api(`/class-quizzes/answers/${answer.id}/regrade`, { method: 'POST', body: {} }); onDone(); } catch (e) { setError(e.message); } finally { setBusy(false); }
+  };
+  return (
+    <div style={{ marginTop: 10 }}>
+      <ErrorBox error={error} />
+      <div className="row" style={{ gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+        <div className="field" style={{ margin: 0 }}>
+          <label>Final mark (out of {answer.maxMarks})</label>
+          <input type="number" min={0} max={answer.maxMarks} step={0.5} value={score} onChange={(e) => setScore(e.target.value)} style={{ width: 90 }} disabled={pending} />
+        </div>
+        <div className="field" style={{ margin: 0, flex: 1, minWidth: 220 }}>
+          <label>Comment for the student (optional)</label>
+          <input value={comment} maxLength={1000} onChange={(e) => setComment(e.target.value)} disabled={pending} />
+        </div>
+        <button className="sm primary" disabled={busy || pending || score === ''} onClick={save}>
+          {answer.status === 'needs_review' || answer.status === 'error' ? 'Set final mark' : 'Override mark'}
+        </button>
+        <button className="sm ghost" disabled={busy || pending} onClick={regrade}>Ask the models again</button>
+      </div>
+    </div>
+  );
+}
+
 /* ==================================================================== *
- * Students: every quiz in their class, grouped by topic
+ * Faculty: review queue across all their classes
+ * ==================================================================== */
+
+export function ReviewQueue() {
+  const [items, setItems] = useState(null);
+  const [error, setError] = useState(null);
+  const load = () => { api('/class-quizzes/review').then((r) => setItems(r.items)).catch((e) => setError(e.message)); };
+  useEffect(() => { load(); }, []);
+
+  if (error && !items) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
+  if (!items) return <div className="page"><Loading rows={4} /></div>;
+
+  return (
+    <div className="page" style={{ maxWidth: 1000 }}>
+      <div className="page-head">
+        <h1>AI marking review</h1>
+        <p>Answers where the two grading models disagreed by more than the quiz's threshold, or where marking failed. Your mark becomes the final one.</p>
+      </div>
+      {items.length === 0 ? (
+        <div className="card"><Empty>Nothing to review. The models agreed on every answer so far.</Empty></div>
+      ) : items.map((it) => (
+        <div className="card" key={it.id} style={{ marginBottom: 14 }}>
+          <div className="row between" style={{ marginBottom: 6 }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-faint)' }}>
+              <Link to={`/classes/${it.class.id}/quizzes/${it.quiz.id}`}>{it.quiz.title}</Link> · {it.class.name} · <Pill>{it.quiz.topicName}</Pill>
+            </div>
+            <div style={{ fontSize: 13 }}><strong>{it.student.name}</strong>{it.student.srn ? <span className="mono" style={{ color: 'var(--text-faint)' }}> {it.student.srn}</span> : null}</div>
+          </div>
+          <div style={{ fontWeight: 600, marginBottom: 6 }}>Q{it.ordinal}. {it.question.prompt}</div>
+          <details style={{ marginBottom: 8 }}>
+            <summary style={{ cursor: 'pointer', color: 'var(--text-dim)', fontSize: 12.5 }}>Model answer and key points</summary>
+            <div style={{ whiteSpace: 'pre-wrap', fontSize: 13, margin: '6px 0' }}>{it.question.modelAnswer}</div>
+            <ul style={{ fontSize: 12.5, margin: 0 }}>{it.question.keyPoints.map((k) => <li key={k}>{k}</li>)}</ul>
+          </details>
+          <div style={{ whiteSpace: 'pre-wrap', padding: 10, background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 13.5 }}>{it.answer}</div>
+          {it.lastError ? <div className="alert warn" style={{ marginTop: 8 }}>Marking failed: {it.lastError}</div> : null}
+          <AnswerMarks r={it} threshold={it.quiz.reviewThreshold} />
+          <ReviewControls answer={it} onDone={load} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/* ==================================================================== *
+ * Students
  * ==================================================================== */
 
 function studentState(q) {
-  if (q.attempt?.submittedAt) return { tone: 'ok', label: 'submitted' };
+  const a = q.attempt;
+  if (a?.submittedAt) {
+    if (a.gradingStatus === 'graded') return { tone: 'ok', label: 'marked' };
+    if (a.gradingStatus === 'needs_review') return { tone: 'warn', label: 'faculty review' };
+    return { tone: 'info', label: 'being marked' };
+  }
   if (q.status === 'closed') return { tone: 'bad', label: 'missed' };
-  if (q.attempt) return { tone: 'warn', label: 'in progress' };
+  if (a) return { tone: 'warn', label: 'in progress' };
   return { tone: 'info', label: 'to do' };
 }
 
 export function MyQuizzes() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
-
-  const load = () => {
-    setError(null);
-    api('/class-quizzes/mine')
-      .then(setData)
-      .catch((e) => setError(e.message));
-  };
-  useEffect(load, []);
+  const load = () => { api('/class-quizzes/mine').then(setData).catch((e) => setError(e.message)); };
+  useEffect(() => { load(); }, []);
 
   if (error && !data) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
   if (!data) return <div className="page"><Loading rows={4} /></div>;
@@ -703,48 +760,37 @@ export function MyQuizzes() {
     <div className="page" style={{ maxWidth: 980 }}>
       <div className="page-head">
         <h1>Class quizzes</h1>
-        <p>Multiple-choice quizzes your faculty set for your class, by topic. Each quiz can be submitted once.</p>
+        <p>Written-answer quizzes from your faculty, by topic. Two AI models mark each answer; you see both marks and their average. If they disagree a lot, your faculty decides the mark.</p>
       </div>
-
       {data.quizzes.length === 0 ? (
-        <div className="card">
-          <Empty action={<Link to="/classes">Go to My classes</Link>}>
-            No quizzes yet. Quizzes appear here once you are in a class and its faculty member opens one.
-          </Empty>
-        </div>
+        <div className="card"><Empty action={<Link to="/classes">Go to My classes</Link>}>No quizzes yet.</Empty></div>
       ) : (
         <>
           {todo.length ? (
             <div className="alert info" style={{ marginBottom: 14 }}>
               <strong>{todo.length} quiz{todo.length === 1 ? '' : 'zes'} waiting for you: </strong>
-              {todo.map((q, i) => (
-                <span key={q.id}>{i ? ', ' : ''}<Link to={`/quizzes/${q.classId}/${q.id}`}>{q.title}</Link>{q.dueAt ? ` (due ${fmtDateTime(q.dueAt)})` : ''}</span>
-              ))}
+              {todo.map((q, i) => <span key={q.id}>{i ? ', ' : ''}<Link to={`/quizzes/${q.classId}/${q.id}`}>{q.title}</Link>{q.dueAt ? ` (due ${fmtDateTime(q.dueAt)})` : ''}</span>)}
             </div>
           ) : null}
-
           {topics.map(([slug, name]) => (
             <div className="card" key={slug} style={{ marginBottom: 12 }}>
               <h3>{name}</h3>
               <div className="table-scroll">
                 <table>
-                  <thead><tr><th>Quiz</th><th>Class</th><th>Questions</th><th>Due</th><th>Status</th><th>Score</th><th /></tr></thead>
+                  <thead><tr><th>Quiz</th><th>Questions</th><th>Due</th><th>Status</th><th>Score</th><th /></tr></thead>
                   <tbody>
                     {data.quizzes.filter((q) => q.topic === slug).map((q) => {
                       const st = studentState(q);
                       const canTake = q.status === 'open' && !q.attempt?.submittedAt;
                       return (
                         <tr key={q.id}>
-                          <td>{q.title}</td>
-                          <td>{q.className}</td>
+                          <td>{q.title}<div style={{ fontSize: 11.5, color: 'var(--text-faint)' }}>{q.className}</div></td>
                           <td>{q.questionCount}{q.timeLimitMinutes ? <span style={{ color: 'var(--text-faint)' }}> · {q.timeLimitMinutes} min</span> : null}</td>
                           <td>{q.dueAt ? fmtDateTime(q.dueAt) : '—'}</td>
                           <td><Pill tone={st.tone}>{st.label}</Pill></td>
-                          <td>{q.attempt?.submittedAt ? `${q.attempt.score} / ${q.attempt.maxScore}` : '—'}</td>
+                          <td>{q.attempt?.score != null ? `${fmtMarks(q.attempt.score)} / ${q.attempt.maxScore}` : '—'}</td>
                           <td style={{ textAlign: 'right' }}>
-                            <Link className={`btn sm ${canTake ? 'primary' : 'ghost'}`} to={`/quizzes/${q.classId}/${q.id}`}>
-                              {canTake ? (q.attempt ? 'Continue' : 'Take quiz') : 'View'}
-                            </Link>
+                            <Link className={`btn sm ${canTake ? 'primary' : 'ghost'}`} to={`/quizzes/${q.classId}/${q.id}`}>{canTake ? (q.attempt ? 'Continue' : 'Take quiz') : 'View'}</Link>
                           </td>
                         </tr>
                       );
@@ -760,13 +806,9 @@ export function MyQuizzes() {
   );
 }
 
-/* ==================================================================== *
- * Students: take one quiz
- * ==================================================================== */
-
 export function TakeQuiz() {
   const { classId, quizId } = useParams();
-  const draftKey = `aca.quiz.${quizId}`;
+  const draftKey = `aca.dquiz.${quizId}`;
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [answers, setAnswers] = useState([]);
@@ -777,189 +819,134 @@ export function TakeQuiz() {
   const accept = (r) => {
     setData(r);
     if (r.questions && !r.attempt?.submittedAt) {
-      // Restore choices made before a refresh.
       let saved = null;
       try { saved = JSON.parse(localStorage.getItem(draftKey) ?? 'null'); } catch { /* ignore */ }
-      setAnswers(Array.isArray(saved) && saved.length === r.questions.length ? saved : r.questions.map(() => null));
+      setAnswers((prev) => (prev.length === r.questions.length ? prev
+        : Array.isArray(saved) && saved.length === r.questions.length ? saved : r.questions.map(() => '')));
     }
   };
+  const load = () => { api(`/classes/${classId}/quizzes/${quizId}`).then(accept).catch((e) => setError(e.message)); };
+  useEffect(() => { load(); }, [classId, quizId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const load = () => {
-    setError(null);
-    api(`/classes/${classId}/quizzes/${quizId}`).then(accept).catch((e) => setError(e.message));
-  };
-  useEffect(load, [classId, quizId]);
-
-  const deadline = data?.attempt?.deadline ?? (data && !data.attempt && data.quiz.dueAt) ?? null;
-  const secondsLeft = deadline ? Math.round((new Date(deadline).getTime() - now) / 1000) : null;
   const submitted = Boolean(data?.attempt?.submittedAt);
   const taking = data && data.questions && !submitted && data.quiz.status === 'open';
+  const deadline = data?.attempt?.deadline ?? (data && !data.attempt ? data.quiz.dueAt : null) ?? null;
+  const secondsLeft = deadline ? Math.round((new Date(deadline).getTime() - now) / 1000) : null;
 
+  // Countdown while answering; poll while the models are marking.
   useEffect(() => {
-    if (!taking || !deadline) return undefined;
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, [taking, deadline]);
+    if (taking && deadline) { const t = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(t); }
+    if (submitted && data?.attempt?.gradingStatus === 'grading') { const t = setInterval(load, 4000); return () => clearInterval(t); }
+    return undefined;
+  }, [taking, deadline, submitted, data?.attempt?.gradingStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const choose = (i, k) => {
-    setAnswers((prev) => {
-      const next = prev.map((a, j) => (j === i ? k : a));
-      localStorage.setItem(draftKey, JSON.stringify(next));
-      return next;
-    });
-  };
+  const write = (i, text) => setAnswers((prev) => {
+    const next = prev.map((a, j) => (j === i ? text : a));
+    localStorage.setItem(draftKey, JSON.stringify(next));
+    return next;
+  });
 
   const submit = async (auto = false) => {
     if (submittedRef.current) return;
-    const unanswered = answers.filter((a) => a == null).length;
-    if (!auto && !window.confirm(unanswered
-      ? `You have ${unanswered} unanswered question${unanswered === 1 ? '' : 's'}. Submit anyway? You cannot change your answers afterwards.`
-      : 'Submit your answers? You cannot change them afterwards.')) return;
+    const blank = answers.filter((a) => !a.trim()).length;
+    if (!auto && !window.confirm(blank ? `${blank} question${blank === 1 ? ' is' : 's are'} unanswered and will get 0. Submit anyway? You can't change your answers afterwards.` : "Submit your answers? You can't change them afterwards.")) return;
     submittedRef.current = true;
-    setBusy(true);
-    setError(null);
+    setBusy(true); setError(null);
     try {
-      const r = await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body: { answers } });
+      accept(await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body: { answers } }));
       localStorage.removeItem(draftKey);
-      accept(r);
     } catch (e) {
       submittedRef.current = false;
       setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+    } finally { setBusy(false); }
   };
-
-  // Hand in automatically when the clock runs out.
   useEffect(() => {
     if (taking && secondsLeft != null && secondsLeft <= 0 && !submittedRef.current) submit(true);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [taking, secondsLeft]);
+  }, [taking, secondsLeft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      accept(await api(`/classes/${classId}/quizzes/${quizId}/start`, { method: 'POST', body: {} }));
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setBusy(false);
-    }
+    setBusy(true); setError(null);
+    try { accept(await api(`/classes/${classId}/quizzes/${quizId}/start`, { method: 'POST', body: {} })); } catch (e) { setError(e.message); } finally { setBusy(false); }
   };
 
   if (error && !data) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
   if (!data) return <div className="page"><Loading rows={4} /></div>;
-
   const { quiz, attempt } = data;
-  const answeredCount = answers.filter((a) => a != null).length;
+  const marking = attempt?.gradingStatus ? MARKING[attempt.gradingStatus] : null;
 
   return (
-    <div className="page" style={{ maxWidth: 860 }}>
+    <div className="page" style={{ maxWidth: 900 }}>
       <div className="page-head">
         <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to="/quizzes">← Class quizzes</Link></div>
         <h1>{quiz.title}</h1>
-        <p>
-          <Pill>{quiz.topicName}</Pill> {data.class.name} · {quiz.questionCount} questions · {quiz.maxScore} marks
-          {quiz.timeLimitMinutes ? ` · ${quiz.timeLimitMinutes} min limit` : ''}
-          {quiz.dueAt ? ` · due ${fmtDateTime(quiz.dueAt)}` : ''}
-        </p>
+        <p><Pill>{quiz.topicName}</Pill> {data.class.name} · {quiz.questionCount} questions · {quiz.maxScore} marks
+          {quiz.timeLimitMinutes ? ` · ${quiz.timeLimitMinutes} min limit` : ''}{quiz.dueAt ? ` · due ${fmtDateTime(quiz.dueAt)}` : ''}</p>
         {quiz.description ? <p style={{ whiteSpace: 'pre-wrap' }}>{quiz.description}</p> : null}
       </div>
-
       <ErrorBox error={error} />
 
       {submitted ? (
         <div className="card" style={{ marginBottom: 14 }}>
           <div className="row between">
             <div>
-              <h3 style={{ margin: 0 }}>Your score: {attempt.score} / {attempt.maxScore}</h3>
+              <h3 style={{ margin: 0 }}>{attempt.score != null ? `Your score: ${fmtMarks(attempt.score)} / ${attempt.maxScore}` : 'Your answers are in'}</h3>
               <div className="card-sub" style={{ margin: '4px 0 0' }}>Submitted {fmtDateTime(attempt.submittedAt)}</div>
             </div>
-            <div style={{ fontSize: 26, fontWeight: 700 }}>{attempt.maxScore ? Math.round((attempt.score / attempt.maxScore) * 100) : 0}%</div>
+            {marking ? <Pill tone={marking.tone}>{marking.label}</Pill> : null}
           </div>
-          {!data.answersRevealed ? (
-            <div className="card-sub" style={{ margin: '10px 0 0' }}>
-              The correct answers and explanations will appear here once the quiz closes{quiz.dueAt ? ` (${fmtDateTime(quiz.dueAt)})` : ''}.
-            </div>
-          ) : null}
+          {attempt.gradingStatus === 'grading' ? <div className="card-sub" style={{ margin: '10px 0 0' }}><span className="spin" /> Two AI models are marking your answers. This page updates by itself.</div> : null}
+          {attempt.gradingStatus === 'needs_review' ? <div className="card-sub" style={{ margin: '10px 0 0' }}>The models disagreed on some answers, so your faculty will set those marks. Your total appears once they have.</div> : null}
         </div>
       ) : quiz.status === 'closed' ? (
         <div className="alert warn" style={{ marginBottom: 14 }}>This quiz has closed{attempt ? '' : ' and you did not take it'}.</div>
       ) : !data.questions ? (
         <div className="card">
           <h3>Ready?</h3>
-          <div className="card-sub">
-            You will have <strong>{quiz.timeLimitMinutes} minutes</strong> from when you press Start
-            {quiz.dueAt ? `, and the quiz closes at ${fmtDateTime(quiz.dueAt)} regardless` : ''}. Your answers are handed in
-            automatically when time runs out. You can submit only once.
-          </div>
+          <div className="card-sub">You'll have <strong>{quiz.timeLimitMinutes} minutes</strong> from when you press Start. Your answers are handed in automatically when time runs out. You can submit only once.</div>
           <button className="primary" onClick={start} disabled={busy}>{busy ? <span className="spin" /> : null} Start quiz</button>
         </div>
       ) : null}
 
-      {data.questions && (taking || data.answersRevealed) ? (
-        <>
-          {data.questions.map((q, i) => {
-            const chosen = data.answersRevealed ? q.yourAnswer : answers[i];
-            return (
-              <div className="quiz-item" key={i}>
-                <div className="row" style={{ gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-                  <span className="quiz-n">{i + 1}</span>
-                  <div style={{ flex: 1, minWidth: 0, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
-                  <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.points} mark{q.points === 1 ? '' : 's'}</span>
-                  {data.answersRevealed ? <Pill tone={q.correct ? 'ok' : 'bad'}>{q.yourAnswer == null ? 'skipped' : q.correct ? 'correct' : 'wrong'}</Pill> : null}
-                </div>
-                {q.codeSnippet ? <pre className="coaching-code">{q.codeSnippet}</pre> : null}
-                <div className="quiz-options" role="radiogroup" aria-label={`Question ${i + 1}`}>
-                  {q.options.map((o, k) => {
-                    let cls = '';
-                    if (data.answersRevealed) {
-                      if (k === q.correctIndex) cls = 'right';
-                      else if (k === chosen) cls = 'wrong';
-                    }
-                    const selected = !data.answersRevealed && chosen === k;
-                    return (
-                      <button
-                        key={k}
-                        role="radio"
-                        aria-checked={chosen === k}
-                        className={`quiz-opt ${cls}`}
-                        style={selected ? { borderColor: 'var(--accent)', boxShadow: 'inset 0 0 0 1px var(--accent)', fontWeight: 600 } : undefined}
-                        disabled={!taking}
-                        onClick={() => choose(i, chosen === k ? null : k)}
-                      >
-                        <span className="mono" style={{ marginRight: 8 }}>{LETTERS[k]}.</span>{o}
-                        {data.answersRevealed && k === chosen ? <span style={{ marginLeft: 'auto', fontSize: 11.5 }}>your answer</span> : null}
-                      </button>
-                    );
-                  })}
-                </div>
-                {data.answersRevealed && q.explanation ? <div className="quiz-why">{q.explanation}</div> : null}
-              </div>
-            );
-          })}
-
+      {data.questions ? data.questions.map((q, i) => (
+        <div className="quiz-item" key={q.ordinal}>
+          <div className="row" style={{ gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
+            <span className="quiz-n">{q.ordinal}</span>
+            <div style={{ flex: 1, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
+            <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.marks} marks</span>
+          </div>
           {taking ? (
-            <div className="card" style={{ position: 'sticky', bottom: 0 }}>
-              <div className="row between">
-                <span style={{ fontSize: 13 }}>
-                  {answeredCount} of {data.questions.length} answered
-                  {secondsLeft != null ? (
-                    <span className="mono" style={{ marginLeft: 12, fontWeight: 700, color: secondsLeft < 60 ? 'var(--bad)' : undefined }}>
-                      {fmtClock(secondsLeft)} left
-                    </span>
-                  ) : null}
-                </span>
-                <button className="primary" onClick={() => submit(false)} disabled={busy}>
-                  {busy ? <span className="spin" /> : null} Submit answers
-                </button>
+            <>
+              <textarea rows={6} maxLength={6000} value={answers[i] ?? ''} onChange={(e) => write(i, e.target.value)} placeholder="Write your answer in plain text." aria-label={`Answer to question ${q.ordinal}`} />
+              <div style={{ textAlign: 'right', fontSize: 11.5, color: 'var(--text-faint)' }}>{(answers[i] ?? '').trim().split(/\s+/).filter(Boolean).length} words</div>
+            </>
+          ) : q.result ? (
+            <>
+              <div style={{ whiteSpace: 'pre-wrap', padding: 10, background: 'var(--bg-elev)', borderRadius: 8, fontSize: 13.5 }}>
+                {q.result.answer || <span style={{ color: 'var(--text-faint)' }}>(no answer)</span>}
               </div>
+              <AnswerMarks r={q.result} />
+            </>
+          ) : null}
+          {data.modelAnswersRevealed && q.modelAnswer ? (
+            <div className="quiz-why" style={{ whiteSpace: 'pre-wrap' }}>
+              <strong>Model answer:</strong> {q.modelAnswer}
+              {q.keyPoints?.length ? <ul style={{ margin: '6px 0 0' }}>{q.keyPoints.map((k) => <li key={k}>{k}</li>)}</ul> : null}
             </div>
           ) : null}
-        </>
-      ) : null}
+        </div>
+      )) : null}
 
+      {taking ? (
+        <div className="card" style={{ position: 'sticky', bottom: 0 }}>
+          <div className="row between">
+            <span style={{ fontSize: 13 }}>
+              {answers.filter((a) => a.trim()).length} of {data.questions.length} answered
+              {secondsLeft != null ? <span className="mono" style={{ marginLeft: 12, fontWeight: 700, color: secondsLeft < 60 ? 'var(--bad)' : undefined }}>{fmtClock(secondsLeft)} left</span> : null}
+            </span>
+            <button className="primary" onClick={() => submit(false)} disabled={busy}>{busy ? <span className="spin" /> : null} Submit answers</button>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

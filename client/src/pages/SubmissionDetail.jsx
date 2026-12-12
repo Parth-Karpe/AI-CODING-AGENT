@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import CodeEditor, { CodeDiffEditor } from '../CodeEditor.jsx';
 import { api } from '../api.js';
+import AttemptHistory from './AttemptHistory.jsx';
 import {
   Pill, ErrorBox, ExplainError, Meter, TOPIC_LABEL, STATUS_LABEL, verdictTone,
   fmtScore, fmtMs, fmtMemory, fmtDate,
@@ -215,6 +216,8 @@ export default function SubmissionDetail() {
           <div><span className="k">Peak memory</span><span className="v">{fmtMemory(s.maxMemoryKb)}</span></div>
         </div>
       </div>
+
+      <AttemptHistory questionId={s.questionId} currentId={s.id} />
 
       <div className="grid cols-2" style={{ marginBottom: 14 }}>
         <div className="card">

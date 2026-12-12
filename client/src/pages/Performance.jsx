@@ -7,6 +7,7 @@ import {
   RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
 } from 'recharts';
 import { api } from '../api.js';
+import QuizProgress from './QuizProgress.jsx';
 import {
   Stat, Pill, Meter, Empty, ErrorBox, CHART, TOPIC_LABEL,
   STATUS_LABEL, fmtScore, fmtMs,
@@ -68,6 +69,8 @@ export default function Performance() {
         topicPerformance={topicPerformance}
         difficultyPerformance={difficultyPerformance}
       />
+
+      <QuizProgress />
 
       <div className="card" style={{ marginBottom: 14 }}>
         <h3>Practice calendar</h3>

@@ -1,47 +1,63 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
+import rateLimit from 'express-rate-limit';
 import { db, logActivity, TOPICS, topicName, transaction } from '../db/index.js';
-import { requireAuth } from '../auth/index.js';
+import { requireAuth, requireInstructor } from '../auth/index.js';
 import { isMember } from '../analytics/cohort.js';
 import { validate } from './validate.js';
+import { aiSettings, aiConfigured, AiError, AI_NOT_CONFIGURED } from '../ai/llm.js';
+import { generateQuestions } from '../ai/descriptive.js';
+import { drain, inBackground, refreshAttempt, BACKGROUND_BUDGET_MS, POLL_BUDGET_MS } from '../ai/answerQueue.js';
 
 /**
- * Class MCQ quizzes.
+ * Class quizzes: descriptive questions on one DSA topic, written by a model
+ * and marked by two other models.
  *
- * A faculty member writes a multiple-choice quiz under one DSA topic for one
- * of their classes. Every member of that class can answer it, once. Scoring is
- * done here on the server; the correct option is never sent to a student
- * until the quiz is closed (by the faculty member or by its due time), so
- * answers cannot be passed around while classmates are still taking it.
+ * Faculty pick a topic; the generator model drafts the questions with a model
+ * answer and key points each; faculty edit or regenerate them and open the
+ * quiz. Every member of the class answers once. Each answer is marked by two
+ * grader models in the background (ai/answerQueue.js); its final mark is the
+ * average, unless the two differ by more than the quiz's review threshold, in
+ * which case it waits in the faculty review queue.
  *
- *   GET    /api/classes/:id/quizzes                     owner: all, with stats; member: open + closed
- *   POST   /api/classes/:id/quizzes                     owner: create
- *   GET    /api/classes/:id/quizzes/:quizId             owner: full + results; member: questions
- *   PUT    /api/classes/:id/quizzes/:quizId             owner: replace (only before anyone answers)
- *   PATCH  /api/classes/:id/quizzes/:quizId             owner: status / due date / title
+ *   GET    /api/ai/status
+ *   POST   /api/classes/:id/quizzes/generate            owner: draft questions (not saved)
+ *   GET    /api/classes/:id/quizzes                     owner: all + stats; member: open + closed
+ *   POST   /api/classes/:id/quizzes                     owner: save
+ *   GET    /api/classes/:id/quizzes/:quizId             owner: full + results; member: questions / marks
+ *   PUT    /api/classes/:id/quizzes/:quizId             owner: replace (only before anyone starts)
+ *   PATCH  /api/classes/:id/quizzes/:quizId             owner: status, due date, threshold, title
  *   DELETE /api/classes/:id/quizzes/:quizId             owner
  *   GET    /api/classes/:id/quizzes/:quizId/results.csv owner
- *   POST   /api/classes/:id/quizzes/:quizId/start       member: start the clock (timed quizzes)
- *   POST   /api/classes/:id/quizzes/:quizId/submit      member: hand in answers
+ *   GET    /api/classes/:id/quizzes/:quizId/students/:userId  owner: one student's marked answers
+ *   POST   /api/classes/:id/quizzes/:quizId/start       member
+ *   POST   /api/classes/:id/quizzes/:quizId/submit      member: { answers: [text, ...] }
  *   GET    /api/class-quizzes/mine                      member: every quiz across their classes
+ *   GET    /api/class-quizzes/review                    faculty: answers waiting for a decision
+ *   POST   /api/class-quizzes/answers/:answerId/review  faculty: set the final mark
+ *   POST   /api/class-quizzes/answers/:answerId/regrade faculty: send back to the models
  */
 export const classQuizzesRouter = Router();
 
-/** Submissions this close after a deadline still count, so an auto-submit at 00:00 is never lost in transit. */
 const GRACE_MS = 2 * 60 * 1000;
-
 const TOPIC_SLUGS = TOPICS.map((t) => t.slug);
 
+const generateLimiter = rateLimit({
+  windowMs: 10 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user?.id ?? req.ip),
+  message: { error: 'Too many question generations in a short time. Please wait a few minutes.' },
+});
+
 const questionSchema = z.object({
-  prompt: z.string().trim().min(1).max(2000),
-  codeSnippet: z.string().max(4000).optional().nullable(),
-  options: z.array(z.string().trim().min(1).max(500)).min(2).max(6),
-  correctIndex: z.number().int().min(0),
-  explanation: z.string().max(2000).optional().default(''),
-  points: z.number().int().min(1).max(10).optional().default(1),
-}).refine((q) => q.correctIndex < q.options.length, { message: 'correctIndex must point at one of the options', path: ['correctIndex'] })
-  .refine((q) => new Set(q.options.map((o) => o.toLowerCase())).size === q.options.length, { message: 'options must be different from each other', path: ['options'] });
+  prompt: z.string().trim().min(5).max(2000),
+  modelAnswer: z.string().trim().min(5).max(5000),
+  keyPoints: z.array(z.string().trim().min(1).max(300)).max(10).optional().default([]),
+  marks: z.number().min(1).max(100).optional().default(10),
+});
 
 const isoDateTime = z
   .string()
@@ -56,7 +72,9 @@ const quizSchema = z.object({
   status: z.enum(['draft', 'open']).optional().default('draft'),
   dueAt: isoDateTime,
   timeLimitMinutes: z.number().int().min(1).max(300).optional().nullable(),
-  questions: z.array(questionSchema).min(1).max(100),
+  reviewThreshold: z.number().min(0).max(100).optional().default(3),
+  generatorModel: z.string().max(200).optional().nullable(),
+  questions: z.array(questionSchema).min(1).max(10),
 });
 
 const patchSchema = z.object({
@@ -65,6 +83,7 @@ const patchSchema = z.object({
   status: z.enum(['draft', 'open', 'closed']).optional(),
   dueAt: isoDateTime,
   timeLimitMinutes: z.number().int().min(1).max(300).optional().nullable(),
+  reviewThreshold: z.number().min(0).max(100).optional(),
 });
 
 /* ------------------------------------------------------------------ *
@@ -72,16 +91,14 @@ const patchSchema = z.object({
  * ------------------------------------------------------------------ */
 
 const newPublicId = () => `QZ-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
-
 const ms = (iso) => (iso ? new Date(iso).getTime() : null);
+const round1 = (n) => (n == null ? null : Math.round(n * 10) / 10);
 
-/** draft | open | closed, with a passed due time counting as closed. */
 function effectiveStatus(quiz, now = Date.now()) {
   if (quiz.status === 'open' && quiz.due_at && now > ms(quiz.due_at)) return 'closed';
   return quiz.status;
 }
 
-/** The moment this attempt must be handed in by, or null for no limit. */
 function attemptDeadline(quiz, attempt) {
   const limits = [];
   if (quiz.due_at) limits.push(ms(quiz.due_at));
@@ -89,10 +106,14 @@ function attemptDeadline(quiz, attempt) {
   return limits.length ? new Date(Math.min(...limits)).toISOString() : null;
 }
 
-/**
- * Resolve :id to a class the caller may see, and say in which capacity.
- * Anyone else gets the same 404 a missing class gets.
- */
+/** Keep marking going while someone is looking at marks that are still pending. */
+async function nudgeQueue() {
+  const pending = await db.get(
+    "SELECT 1 AS x FROM class_quiz_answers WHERE status = 'queued' OR (status = 'grading' AND lease_until < NOW()) LIMIT 1",
+  );
+  if (pending) inBackground(drain(POLL_BUDGET_MS));
+}
+
 async function withClass(req, res, next) {
   try {
     const cls = await db.get('SELECT * FROM classes WHERE public_id = ?', req.params.id);
@@ -113,7 +134,11 @@ function ownerOnly(req, res, next) {
   return next();
 }
 
-/** Resolve :quizId inside req.class. Drafts do not exist as far as students are concerned. */
+function memberOnly(req, res, next) {
+  if (req.isOwner) return res.status(403).json({ error: 'Only students in this class answer its quizzes.' });
+  return next();
+}
+
 async function withQuiz(req, res, next) {
   try {
     const quiz = await db.get('SELECT * FROM class_quizzes WHERE public_id = ? AND class_id = ?', req.params.quizId, req.class.id);
@@ -125,11 +150,8 @@ async function withQuiz(req, res, next) {
   }
 }
 
-const questionsOf = (quizId) =>
-  db.all('SELECT * FROM class_quiz_questions WHERE quiz_id = ? ORDER BY ordinal', quizId);
-
-const memberCount = async (classId) =>
-  (await db.get('SELECT COUNT(*) AS n FROM class_members WHERE class_id = ?', classId)).n;
+const questionsOf = (quizId) => db.all('SELECT * FROM class_quiz_questions WHERE quiz_id = ? ORDER BY ordinal', quizId);
+const memberCount = async (classId) => (await db.get('SELECT COUNT(*) AS n FROM class_members WHERE class_id = ?', classId)).n;
 
 function quizSummary(q) {
   return {
@@ -142,71 +164,107 @@ function quizSummary(q) {
     storedStatus: q.status,
     dueAt: q.due_at,
     timeLimitMinutes: q.time_limit_minutes,
+    reviewThreshold: q.review_threshold,
+    generatorModel: q.generator_model,
     createdAt: q.created_at,
     updatedAt: q.updated_at,
+  };
+}
+
+const ownerQuestion = (q) => ({
+  ordinal: q.ordinal,
+  prompt: q.prompt,
+  modelAnswer: q.model_answer,
+  keyPoints: JSON.parse(q.key_points_json || '[]'),
+  marks: q.points,
+});
+
+/** One marked answer, as both faculty and (after submitting) the student see it. */
+function answerView(a, { includeAnswer = true } = {}) {
+  return {
+    id: a.id,
+    ordinal: a.ordinal,
+    ...(includeAnswer ? { answer: a.answer } : {}),
+    maxMarks: a.max_marks,
+    status: a.status,
+    graderA: a.grader_a_score == null ? null : { model: a.grader_a_model, score: a.grader_a_score, feedback: a.grader_a_feedback },
+    graderB: a.grader_b_score == null ? null : { model: a.grader_b_model, score: a.grader_b_score, feedback: a.grader_b_feedback },
+    average: a.average_score,
+    difference: a.grader_a_score == null || a.grader_b_score == null ? null : Math.abs(a.grader_a_score - a.grader_b_score),
+    finalScore: a.final_score,
+    reviewComment: a.review_comment,
+    reviewedAt: a.reviewed_at,
   };
 }
 
 async function insertQuestions(quizId, questions) {
   for (const [i, q] of questions.entries()) {
     await db.run(
-      `INSERT INTO class_quiz_questions (quiz_id, ordinal, prompt, code_snippet, options_json, correct_index, explanation, points)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      quizId, i + 1, q.prompt, q.codeSnippet?.trim() ? q.codeSnippet : null,
-      JSON.stringify(q.options), q.correctIndex, q.explanation ?? '', q.points ?? 1,
+      `INSERT INTO class_quiz_questions (quiz_id, ordinal, prompt, model_answer, key_points_json, points)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      quizId, i + 1, q.prompt, q.modelAnswer, JSON.stringify(q.keyPoints ?? []), q.marks ?? 10,
     );
   }
 }
 
-/** Every member of the class with their attempt (or none), for the faculty results view. */
+/** Every class member with their attempt; per-question averages. */
 async function resultsFor(quiz, questions) {
   const rows = await db.all(
-    `SELECT u.id, u.display_name, u.email, u.roll_no, a.started_at, a.submitted_at, a.answers_json, a.score, a.max_score
-     FROM class_members m
-     JOIN users u ON u.id = m.user_id
-     LEFT JOIN class_quiz_attempts a ON a.user_id = u.id AND a.quiz_id = ?
-     WHERE m.class_id = ?
-     ORDER BY LOWER(u.display_name)`,
+    `SELECT u.id, u.display_name, u.email, u.srn, u.roll_no,
+            a.id AS attempt_id, a.started_at, a.submitted_at, a.score, a.max_score, a.grading_status
+       FROM class_members m
+       JOIN users u ON u.id = m.user_id
+       LEFT JOIN class_quiz_attempts a ON a.user_id = u.id AND a.quiz_id = ?
+      WHERE m.class_id = ?
+      ORDER BY LOWER(u.display_name)`,
     quiz.id,
     quiz.class_id,
   );
   const maxScore = questions.reduce((s, q) => s + q.points, 0);
-  const students = rows.map((r) => ({
-    id: r.id,
-    name: r.display_name,
-    email: r.email,
-    rollNo: r.roll_no,
-    status: r.submitted_at ? 'submitted' : r.started_at ? 'in_progress' : 'not_started',
-    startedAt: r.started_at,
-    submittedAt: r.submitted_at,
-    score: r.score,
-    maxScore: r.max_score ?? maxScore,
-    percent: r.submitted_at && r.max_score ? Math.round((r.score / r.max_score) * 100) : null,
-    answers: r.answers_json ? JSON.parse(r.answers_json) : null,
-  }));
+  const answers = await db.all(
+    `SELECT ans.attempt_id, ans.ordinal, ans.status, ans.final_score, ans.average_score, ans.max_marks
+       FROM class_quiz_answers ans JOIN class_quiz_attempts a ON a.id = ans.attempt_id
+      WHERE a.quiz_id = ?`,
+    quiz.id,
+  );
+  const byAttempt = new Map();
+  for (const a of answers) {
+    if (!byAttempt.has(a.attempt_id)) byAttempt.set(a.attempt_id, []);
+    byAttempt.get(a.attempt_id).push(a);
+  }
 
-  const submitted = students.filter((s) => s.status === 'submitted');
-  const perQuestion = questions.map((q, i) => {
-    const options = JSON.parse(q.options_json);
-    const counts = options.map(() => 0);
-    let skipped = 0;
-    for (const s of submitted) {
-      const a = s.answers?.[i];
-      if (a == null || a < 0 || a >= options.length) skipped += 1;
-      else counts[a] += 1;
-    }
+  const students = rows.map((r) => {
+    const mine = (byAttempt.get(r.attempt_id) ?? []).sort((x, y) => x.ordinal - y.ordinal);
+    // A provisional total from model averages while marking or review is still open.
+    const provisional = mine.length ? round1(mine.reduce((s, a) => s + (a.final_score ?? a.average_score ?? 0), 0)) : null;
     return {
-      ordinal: q.ordinal,
-      correctCount: counts[q.correct_index],
-      percentCorrect: submitted.length ? Math.round((counts[q.correct_index] / submitted.length) * 100) : null,
-      optionCounts: counts,
-      skipped,
+      id: r.id,
+      name: r.display_name,
+      email: r.email,
+      srn: r.srn,
+      status: r.submitted_at ? 'submitted' : r.started_at ? 'in_progress' : 'not_started',
+      gradingStatus: r.grading_status,
+      submittedAt: r.submitted_at,
+      score: r.score,
+      provisionalScore: provisional,
+      maxScore: r.max_score ?? maxScore,
+      percent: r.score != null && r.max_score ? Math.round((r.score / r.max_score) * 100) : null,
+      needsReview: mine.filter((a) => a.status === 'needs_review' || a.status === 'error').length,
+      perQuestion: mine.map((a) => ({ ordinal: a.ordinal, status: a.status, finalScore: a.final_score, average: a.average_score })),
     };
   });
 
-  const avg = submitted.length
-    ? Math.round((submitted.reduce((s, x) => s + (x.percent ?? 0), 0) / submitted.length) * 10) / 10
-    : null;
+  const submitted = students.filter((s) => s.status === 'submitted');
+  const finished = students.filter((s) => s.percent != null);
+  const perQuestion = questions.map((q) => {
+    const marks = answers.filter((a) => a.ordinal === q.ordinal && a.final_score != null).map((a) => a.final_score);
+    return {
+      ordinal: q.ordinal,
+      marked: marks.length,
+      averageMarks: marks.length ? round1(marks.reduce((s, x) => s + x, 0) / marks.length) : null,
+      needsReview: answers.filter((a) => a.ordinal === q.ordinal && (a.status === 'needs_review' || a.status === 'error')).length,
+    };
+  });
 
   return {
     summary: {
@@ -214,7 +272,9 @@ async function resultsFor(quiz, questions) {
       submitted: submitted.length,
       inProgress: students.filter((s) => s.status === 'in_progress').length,
       notStarted: students.filter((s) => s.status === 'not_started').length,
-      averagePercent: avg,
+      beingMarked: students.filter((s) => s.gradingStatus === 'grading').length,
+      needsReview: answers.filter((a) => a.status === 'needs_review' || a.status === 'error').length,
+      averagePercent: finished.length ? round1(finished.reduce((s, x) => s + x.percent, 0) / finished.length) : null,
       maxScore,
     },
     students,
@@ -222,15 +282,15 @@ async function resultsFor(quiz, questions) {
   };
 }
 
-/** The quiz as a student sees it: answers only once it is closed and they have handed in. */
-function studentView(quiz, questions, attempt) {
+/** The quiz as a student sees it. */
+async function studentView(quiz, questions, attempt) {
   const status = effectiveStatus(quiz);
   const submitted = Boolean(attempt?.submitted_at);
-  const reveal = submitted && status === 'closed';
-  // A timed quiz's questions stay hidden until the student starts the clock.
+  const revealModel = submitted && status === 'closed';
   const showQuestions = submitted || !quiz.time_limit_minutes || Boolean(attempt?.started_at);
-  const answers = attempt?.answers_json ? JSON.parse(attempt.answers_json) : null;
-
+  const answers = submitted
+    ? await db.all('SELECT * FROM class_quiz_answers WHERE attempt_id = ? ORDER BY ordinal', attempt.id)
+    : [];
   return {
     quiz: { ...quizSummary(quiz), questionCount: questions.length, maxScore: questions.reduce((s, q) => s + q.points, 0) },
     attempt: attempt
@@ -238,23 +298,23 @@ function studentView(quiz, questions, attempt) {
           startedAt: attempt.started_at,
           submittedAt: attempt.submitted_at,
           deadline: submitted ? null : attemptDeadline(quiz, attempt),
+          gradingStatus: attempt.grading_status,
           score: attempt.score,
           maxScore: attempt.max_score,
-          answers,
         }
       : null,
-    answersRevealed: reveal,
+    modelAnswersRevealed: revealModel,
     questions: showQuestions
-      ? questions.map((q, i) => ({
-          ordinal: q.ordinal,
-          prompt: q.prompt,
-          codeSnippet: q.code_snippet,
-          options: JSON.parse(q.options_json),
-          points: q.points,
-          ...(reveal
-            ? { correctIndex: q.correct_index, explanation: q.explanation, yourAnswer: answers?.[i] ?? null, correct: answers?.[i] === q.correct_index }
-            : {}),
-        }))
+      ? questions.map((q) => {
+          const a = answers.find((x) => x.question_id === q.id);
+          return {
+            ordinal: q.ordinal,
+            prompt: q.prompt,
+            marks: q.points,
+            ...(revealModel ? { modelAnswer: q.model_answer, keyPoints: JSON.parse(q.key_points_json || '[]') } : {}),
+            ...(a ? { result: answerView(a) } : {}),
+          };
+        })
       : null,
   };
 }
@@ -264,33 +324,89 @@ function csvField(v) {
   return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
+/** Answer + its class, checked against the caller: faculty of that class, or an admin. */
+async function answerForFaculty(req, res) {
+  const id = Number(req.params.answerId);
+  const row = Number.isInteger(id) && await db.get(
+    `SELECT ans.*, qz.class_id, qz.public_id AS quiz_public_id, c.instructor_id, a.user_id
+       FROM class_quiz_answers ans
+       JOIN class_quiz_attempts a ON a.id = ans.attempt_id
+       JOIN class_quizzes qz ON qz.id = a.quiz_id
+       JOIN classes c ON c.id = qz.class_id
+      WHERE ans.id = ?`,
+    id,
+  );
+  if (!row || (req.user.role !== 'admin' && row.instructor_id !== req.user.id)) {
+    res.status(404).json({ error: 'Answer not found.' });
+    return null;
+  }
+  return row;
+}
+
 /* ------------------------------------------------------------------ *
- * Routes
+ * AI
  * ------------------------------------------------------------------ */
 
-/** GET /api/class-quizzes/mine — every quiz a student can take, across their classes. */
+classQuizzesRouter.get('/ai/status', requireAuth, requireInstructor, (req, res) => {
+  const s = aiSettings();
+  res.json({ configured: aiConfigured(), provider: s.provider, models: s.models });
+});
+
+classQuizzesRouter.post(
+  '/classes/:id/quizzes/generate',
+  requireAuth,
+  withClass,
+  ownerOnly,
+  generateLimiter,
+  validate(z.object({
+    topic: z.enum(TOPIC_SLUGS),
+    difficulty: z.enum(['easy', 'medium', 'hard']).optional().default('medium'),
+    notes: z.string().max(500).optional().default(''),
+    count: z.number().int().min(1).max(10).optional().default(5),
+    avoid: z.array(z.string().max(2000)).max(20).optional().default([]),
+  })),
+  async (req, res, next) => {
+    try {
+      if (!aiConfigured()) return res.status(503).json({ error: AI_NOT_CONFIGURED });
+      const r = await generateQuestions({ topicName: topicName(req.body.topic), ...req.body });
+      await logActivity(req.user.id, 'class.quiz_generated', { class: req.class.public_id, topic: req.body.topic, count: req.body.count, model: r.model });
+      return res.json(r);
+    } catch (err) {
+      if (err instanceof AiError) return res.status(err.status).json({ error: err.message });
+      return next(err);
+    }
+  },
+);
+
+/* ------------------------------------------------------------------ *
+ * Listing
+ * ------------------------------------------------------------------ */
+
 classQuizzesRouter.get('/class-quizzes/mine', requireAuth, async (req, res, next) => {
   try {
     const rows = await db.all(
       `SELECT q.*, c.public_id AS class_public_id, c.name AS class_name,
-              a.started_at, a.submitted_at, a.score, a.max_score,
-              (SELECT COUNT(*) FROM class_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count
-       FROM class_members m
-       JOIN classes c ON c.id = m.class_id
-       JOIN class_quizzes q ON q.class_id = c.id AND q.status <> 'draft'
-       LEFT JOIN class_quiz_attempts a ON a.quiz_id = q.id AND a.user_id = m.user_id
-       WHERE m.user_id = ?
-       ORDER BY q.created_at DESC`,
+              a.started_at, a.submitted_at, a.score, a.max_score, a.grading_status,
+              (SELECT COUNT(*) FROM class_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
+              (SELECT COALESCE(SUM(qq.points), 0) FROM class_quiz_questions qq WHERE qq.quiz_id = q.id) AS total_marks
+         FROM class_members m
+         JOIN classes c ON c.id = m.class_id
+         JOIN class_quizzes q ON q.class_id = c.id AND q.status <> 'draft'
+         LEFT JOIN class_quiz_attempts a ON a.quiz_id = q.id AND a.user_id = m.user_id
+        WHERE m.user_id = ?
+        ORDER BY q.created_at DESC`,
       req.user.id,
     );
+    if (rows.some((r) => r.grading_status === 'grading')) await nudgeQueue();
     res.json({
       quizzes: rows.map((r) => ({
         ...quizSummary(r),
         classId: r.class_public_id,
         className: r.class_name,
         questionCount: r.question_count,
+        totalMarks: r.total_marks,
         attempt: r.started_at
-          ? { startedAt: r.started_at, submittedAt: r.submitted_at, score: r.score, maxScore: r.max_score }
+          ? { startedAt: r.started_at, submittedAt: r.submitted_at, score: r.score, maxScore: r.max_score, gradingStatus: r.grading_status }
           : null,
       })),
     });
@@ -299,7 +415,6 @@ classQuizzesRouter.get('/class-quizzes/mine', requireAuth, async (req, res, next
   }
 });
 
-/** GET /api/classes/:id/quizzes */
 classQuizzesRouter.get('/classes/:id/quizzes', requireAuth, withClass, async (req, res, next) => {
   try {
     if (req.isOwner) {
@@ -308,31 +423,35 @@ classQuizzesRouter.get('/classes/:id/quizzes', requireAuth, withClass, async (re
         `SELECT q.*,
                 (SELECT COUNT(*) FROM class_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
                 (SELECT COUNT(*) FROM class_quiz_attempts a WHERE a.quiz_id = q.id AND a.submitted_at IS NOT NULL) AS submitted,
-                (SELECT AVG(a.score::float / NULLIF(a.max_score, 0)) FROM class_quiz_attempts a
-                  WHERE a.quiz_id = q.id AND a.submitted_at IS NOT NULL) AS avg_ratio
-         FROM class_quizzes q WHERE q.class_id = ? ORDER BY q.topic_slug, q.created_at`,
+                (SELECT AVG(a.score / NULLIF(a.max_score, 0)) FROM class_quiz_attempts a
+                  WHERE a.quiz_id = q.id AND a.score IS NOT NULL) AS avg_ratio,
+                (SELECT COUNT(*) FROM class_quiz_answers ans JOIN class_quiz_attempts a ON a.id = ans.attempt_id
+                  WHERE a.quiz_id = q.id AND ans.status IN ('needs_review', 'error')) AS needs_review
+           FROM class_quizzes q WHERE q.class_id = ? ORDER BY q.topic_slug, q.created_at`,
         req.class.id,
       );
       return res.json({
         role: 'owner',
         topics: TOPICS,
         members,
+        ai: { configured: aiConfigured(), models: aiSettings().models },
         quizzes: rows.map((r) => ({
           ...quizSummary(r),
           questionCount: r.question_count,
           submitted: r.submitted,
+          needsReview: r.needs_review,
           averagePercent: r.avg_ratio == null ? null : Math.round(r.avg_ratio * 1000) / 10,
         })),
       });
     }
 
     const rows = await db.all(
-      `SELECT q.*, a.started_at, a.submitted_at, a.score, a.max_score,
+      `SELECT q.*, a.started_at, a.submitted_at, a.score, a.max_score, a.grading_status,
               (SELECT COUNT(*) FROM class_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count
-       FROM class_quizzes q
-       LEFT JOIN class_quiz_attempts a ON a.quiz_id = q.id AND a.user_id = ?
-       WHERE q.class_id = ? AND q.status <> 'draft'
-       ORDER BY q.topic_slug, q.created_at`,
+         FROM class_quizzes q
+         LEFT JOIN class_quiz_attempts a ON a.quiz_id = q.id AND a.user_id = ?
+        WHERE q.class_id = ? AND q.status <> 'draft'
+        ORDER BY q.topic_slug, q.created_at`,
       req.user.id,
       req.class.id,
     );
@@ -343,7 +462,7 @@ classQuizzesRouter.get('/classes/:id/quizzes', requireAuth, withClass, async (re
         ...quizSummary(r),
         questionCount: r.question_count,
         attempt: r.started_at
-          ? { startedAt: r.started_at, submittedAt: r.submitted_at, score: r.score, maxScore: r.max_score }
+          ? { startedAt: r.started_at, submittedAt: r.submitted_at, score: r.score, maxScore: r.max_score, gradingStatus: r.grading_status }
           : null,
       })),
     });
@@ -352,83 +471,68 @@ classQuizzesRouter.get('/classes/:id/quizzes', requireAuth, withClass, async (re
   }
 });
 
-/** POST /api/classes/:id/quizzes — create a quiz under one topic. */
-classQuizzesRouter.post(
-  '/classes/:id/quizzes',
-  requireAuth,
-  withClass,
-  ownerOnly,
-  validate(quizSchema),
-  async (req, res, next) => {
-    try {
-      const b = req.body;
-      const quiz = await transaction(async () => {
-        const row = await db.get(
-          `INSERT INTO class_quizzes (public_id, class_id, topic_slug, title, description, status, due_at, time_limit_minutes, created_by)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
-          newPublicId(), req.class.id, b.topic, b.title, b.description ?? '', b.status,
-          b.dueAt ? new Date(b.dueAt).toISOString() : null, b.timeLimitMinutes ?? null, req.user.id,
-        );
-        await insertQuestions(row.id, b.questions);
-        return row;
-      });
-      await logActivity(req.user.id, 'class.quiz_created', { class: req.class.public_id, quiz: quiz.public_id, topic: b.topic });
-      res.status(201).json({ quiz: { ...quizSummary(quiz), questionCount: b.questions.length } });
-    } catch (err) {
-      next(err);
-    }
-  },
-);
+/* ------------------------------------------------------------------ *
+ * Faculty: create, edit, control
+ * ------------------------------------------------------------------ */
 
-/** GET /api/classes/:id/quizzes/:quizId */
+classQuizzesRouter.post('/classes/:id/quizzes', requireAuth, withClass, ownerOnly, validate(quizSchema), async (req, res, next) => {
+  try {
+    const b = req.body;
+    const quiz = await transaction(async () => {
+      const row = await db.get(
+        `INSERT INTO class_quizzes (public_id, class_id, topic_slug, title, description, status, due_at, time_limit_minutes,
+                                    review_threshold, generator_model, created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+        newPublicId(), req.class.id, b.topic, b.title, b.description ?? '', b.status,
+        b.dueAt ? new Date(b.dueAt).toISOString() : null, b.timeLimitMinutes ?? null,
+        b.reviewThreshold, b.generatorModel ?? null, req.user.id,
+      );
+      await insertQuestions(row.id, b.questions);
+      return row;
+    });
+    await logActivity(req.user.id, 'class.quiz_created', { class: req.class.public_id, quiz: quiz.public_id, topic: b.topic });
+    res.status(201).json({ quiz: { ...quizSummary(quiz), questionCount: b.questions.length } });
+  } catch (err) {
+    next(err);
+  }
+});
+
 classQuizzesRouter.get('/classes/:id/quizzes/:quizId', requireAuth, withClass, withQuiz, async (req, res, next) => {
   try {
     const questions = await questionsOf(req.quiz.id);
     if (req.isOwner) {
+      await nudgeQueue();
       return res.json({
         role: 'owner',
         class: { id: req.class.public_id, name: req.class.name },
         quiz: quizSummary(req.quiz),
-        questions: questions.map((q) => ({
-          ordinal: q.ordinal,
-          prompt: q.prompt,
-          codeSnippet: q.code_snippet,
-          options: JSON.parse(q.options_json),
-          correctIndex: q.correct_index,
-          explanation: q.explanation,
-          points: q.points,
-        })),
+        questions: questions.map(ownerQuestion),
         results: await resultsFor(req.quiz, questions),
       });
     }
     const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, req.user.id);
-    return res.json({ role: 'member', class: { id: req.class.public_id, name: req.class.name }, ...studentView(req.quiz, questions, attempt) });
+    if (attempt?.grading_status === 'grading') await nudgeQueue();
+    return res.json({ role: 'member', class: { id: req.class.public_id, name: req.class.name }, ...(await studentView(req.quiz, questions, attempt)) });
   } catch (err) {
     return next(err);
   }
 });
 
-/** PUT /api/classes/:id/quizzes/:quizId — replace the whole quiz, allowed only until someone starts it. */
 classQuizzesRouter.put(
   '/classes/:id/quizzes/:quizId',
-  requireAuth,
-  withClass,
-  ownerOnly,
-  withQuiz,
-  validate(quizSchema),
+  requireAuth, withClass, ownerOnly, withQuiz, validate(quizSchema),
   async (req, res, next) => {
     try {
       const b = req.body;
       const updated = await transaction(async () => {
-        // Locked so a student starting the quiz at this instant cannot slip in between the check and the rewrite.
         await db.get('SELECT id FROM class_quizzes WHERE id = ? FOR UPDATE', req.quiz.id);
-        const taken = await db.get('SELECT 1 FROM class_quiz_attempts WHERE quiz_id = ? LIMIT 1', req.quiz.id);
-        if (taken) return null;
+        if (await db.get('SELECT 1 FROM class_quiz_attempts WHERE quiz_id = ? LIMIT 1', req.quiz.id)) return null;
         const row = await db.get(
-          `UPDATE class_quizzes SET topic_slug = ?, title = ?, description = ?, status = ?, due_at = ?, time_limit_minutes = ?, updated_at = NOW()
-           WHERE id = ? RETURNING *`,
-          b.topic, b.title, b.description ?? '', b.status,
-          b.dueAt ? new Date(b.dueAt).toISOString() : null, b.timeLimitMinutes ?? null, req.quiz.id,
+          `UPDATE class_quizzes SET topic_slug = ?, title = ?, description = ?, status = ?, due_at = ?, time_limit_minutes = ?,
+                  review_threshold = ?, generator_model = COALESCE(?, generator_model), updated_at = NOW()
+            WHERE id = ? RETURNING *`,
+          b.topic, b.title, b.description ?? '', b.status, b.dueAt ? new Date(b.dueAt).toISOString() : null,
+          b.timeLimitMinutes ?? null, b.reviewThreshold, b.generatorModel ?? null, req.quiz.id,
         );
         await db.run('DELETE FROM class_quiz_questions WHERE quiz_id = ?', req.quiz.id);
         await insertQuestions(req.quiz.id, b.questions);
@@ -436,7 +540,7 @@ classQuizzesRouter.put(
       });
       if (!updated) {
         return res.status(409).json({
-          error: 'Students have already started this quiz, so its questions can no longer change. You can still change its title, due date or status, or close it.',
+          error: 'Students have already started this quiz, so its questions can no longer change. You can still change its title, due date, review threshold or status.',
         });
       }
       await logActivity(req.user.id, 'class.quiz_updated', { class: req.class.public_id, quiz: req.quiz.public_id });
@@ -447,20 +551,15 @@ classQuizzesRouter.put(
   },
 );
 
-/** PATCH /api/classes/:id/quizzes/:quizId — open, close, reopen, move the due date, rename. */
 classQuizzesRouter.patch(
   '/classes/:id/quizzes/:quizId',
-  requireAuth,
-  withClass,
-  ownerOnly,
-  withQuiz,
-  validate(patchSchema),
+  requireAuth, withClass, ownerOnly, withQuiz, validate(patchSchema),
   async (req, res, next) => {
     try {
       const b = req.body;
-      if (b.status === 'draft' && req.quiz.status !== 'draft') {
-        const taken = await db.get('SELECT 1 FROM class_quiz_attempts WHERE quiz_id = ? LIMIT 1', req.quiz.id);
-        if (taken) return res.status(409).json({ error: 'Students have already started this quiz, so it cannot go back to draft. Close it instead.' });
+      if (b.status === 'draft' && req.quiz.status !== 'draft'
+        && (await db.get('SELECT 1 FROM class_quiz_attempts WHERE quiz_id = ? LIMIT 1', req.quiz.id))) {
+        return res.status(409).json({ error: 'Students have already started this quiz, so it cannot go back to draft. Close it instead.' });
       }
       const sets = [];
       const params = [];
@@ -469,13 +568,27 @@ classQuizzesRouter.patch(
       if (b.status !== undefined) { sets.push('status = ?'); params.push(b.status); }
       if (b.dueAt !== undefined) { sets.push('due_at = ?'); params.push(b.dueAt ? new Date(b.dueAt).toISOString() : null); }
       if (b.timeLimitMinutes !== undefined) { sets.push('time_limit_minutes = ?'); params.push(b.timeLimitMinutes); }
+      if (b.reviewThreshold !== undefined) { sets.push('review_threshold = ?'); params.push(b.reviewThreshold); }
       if (sets.length === 0) return res.status(400).json({ error: 'Nothing to change.' });
 
-      const row = await db.get(
-        `UPDATE class_quizzes SET ${sets.join(', ')}, updated_at = NOW() WHERE id = ? RETURNING *`,
-        ...params,
-        req.quiz.id,
-      );
+      const row = await transaction(async () => {
+        const updated = await db.get(`UPDATE class_quizzes SET ${sets.join(', ')}, updated_at = NOW() WHERE id = ? RETURNING *`, ...params, req.quiz.id);
+        if (b.reviewThreshold !== undefined) {
+          // Re-apply the new threshold to answers the models marked and no
+          // faculty member has decided on yet.
+          const affected = await db.all(
+            `UPDATE class_quiz_answers ans
+                SET status = CASE WHEN ABS(ans.grader_a_score - ans.grader_b_score) > ? THEN 'needs_review' ELSE 'graded' END,
+                    final_score = CASE WHEN ABS(ans.grader_a_score - ans.grader_b_score) > ? THEN NULL ELSE ans.average_score END
+               FROM class_quiz_attempts a
+              WHERE a.id = ans.attempt_id AND a.quiz_id = ? AND ans.status IN ('graded', 'needs_review')
+              RETURNING ans.attempt_id`,
+            b.reviewThreshold, b.reviewThreshold, req.quiz.id,
+          );
+          for (const id of new Set(affected.map((r) => r.attempt_id))) await refreshAttempt(id);
+        }
+        return updated;
+      });
       await logActivity(req.user.id, 'class.quiz_changed', { class: req.class.public_id, quiz: req.quiz.public_id, ...b });
       return res.json({ quiz: quizSummary(row) });
     } catch (err) {
@@ -484,7 +597,6 @@ classQuizzesRouter.patch(
   },
 );
 
-/** DELETE /api/classes/:id/quizzes/:quizId — removes the quiz and every answer to it. */
 classQuizzesRouter.delete('/classes/:id/quizzes/:quizId', requireAuth, withClass, ownerOnly, withQuiz, async (req, res, next) => {
   try {
     await db.run('DELETE FROM class_quizzes WHERE id = ?', req.quiz.id);
@@ -495,124 +607,210 @@ classQuizzesRouter.delete('/classes/:id/quizzes/:quizId', requireAuth, withClass
   }
 });
 
-/** GET /api/classes/:id/quizzes/:quizId/results.csv — one row per student. */
 classQuizzesRouter.get('/classes/:id/quizzes/:quizId/results.csv', requireAuth, withClass, ownerOnly, withQuiz, async (req, res, next) => {
   try {
     const questions = await questionsOf(req.quiz.id);
     const { students } = await resultsFor(req.quiz, questions);
-    const header = ['Student', 'Email', 'Roll no', 'Status', 'Score', 'Out of', 'Percent', 'Submitted at',
-      ...questions.map((q) => `Q${q.ordinal}`)];
+    const header = ['Student', 'Email', 'SRN', 'Status', 'Marking', 'Final score', 'Out of', 'Percent', 'Submitted at',
+      ...questions.map((q) => `Q${q.ordinal} (/${q.points})`)];
     const lines = [header.map(csvField).join(',')];
     for (const s of students) {
-      const perQ = questions.map((q, i) => {
-        if (!s.answers) return '';
-        const a = s.answers[i];
-        if (a == null) return 'skipped';
-        return a === q.correct_index ? 'correct' : 'wrong';
+      const perQ = questions.map((q) => {
+        const a = s.perQuestion.find((x) => x.ordinal === q.ordinal);
+        if (!a) return '';
+        if (a.finalScore != null) return a.finalScore;
+        return a.status === 'needs_review' ? 'review' : a.status;
       });
       lines.push([
-        s.name, s.email, s.rollNo ?? '', s.status.replace('_', ' '),
-        s.submittedAt ? s.score : '', s.maxScore, s.percent ?? '', s.submittedAt ?? '', ...perQ,
+        s.name, s.email, s.srn ?? '', s.status.replace('_', ' '), s.gradingStatus ?? '',
+        s.score ?? '', s.maxScore, s.percent ?? '', s.submittedAt ?? '', ...perQ,
       ].map(csvField).join(','));
     }
     const base = `${req.class.name}-${req.quiz.title}`.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'quiz';
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="${base}.csv"`);
-    await logActivity(req.user.id, 'class.quiz_results_exported', { class: req.class.public_id, quiz: req.quiz.public_id });
     res.send(lines.join('\r\n') + '\r\n');
   } catch (err) {
     next(err);
   }
 });
 
-/** Members only: the faculty member previews from their own view, not by taking it. */
-function memberOnly(req, res, next) {
-  if (req.isOwner) return res.status(403).json({ error: 'Only students in this class answer its quizzes.' });
-  return next();
-}
-
-/** POST /api/classes/:id/quizzes/:quizId/start — open an attempt; for a timed quiz this starts the clock. */
-classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withClass, withQuiz, memberOnly, async (req, res, next) => {
+classQuizzesRouter.get('/classes/:id/quizzes/:quizId/students/:userId', requireAuth, withClass, ownerOnly, withQuiz, async (req, res, next) => {
   try {
-    if (effectiveStatus(req.quiz) !== 'open') {
-      return res.status(409).json({ error: 'This quiz is closed.' });
-    }
-    await db.run(
-      'INSERT INTO class_quiz_attempts (quiz_id, user_id) VALUES (?, ?) ON CONFLICT (quiz_id, user_id) DO NOTHING',
-      req.quiz.id,
-      req.user.id,
-    );
-    const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, req.user.id);
+    const userId = Number(req.params.userId);
+    const student = Number.isInteger(userId) && await db.get('SELECT id, display_name, email, srn FROM users WHERE id = ?', userId);
+    if (!student || !(await isMember(req.class.id, userId))) return res.status(404).json({ error: 'That student is not in this class.' });
+    const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, userId);
     const questions = await questionsOf(req.quiz.id);
-    res.json(studentView(req.quiz, questions, attempt));
+    const answers = attempt ? await db.all('SELECT * FROM class_quiz_answers WHERE attempt_id = ? ORDER BY ordinal', attempt.id) : [];
+    res.json({
+      student: { id: student.id, name: student.display_name, email: student.email, srn: student.srn },
+      quiz: quizSummary(req.quiz),
+      attempt: attempt && { submittedAt: attempt.submitted_at, score: attempt.score, maxScore: attempt.max_score, gradingStatus: attempt.grading_status },
+      questions: questions.map((q) => ({
+        ...ownerQuestion(q),
+        result: (() => { const a = answers.find((x) => x.question_id === q.id); return a ? answerView(a) : null; })(),
+      })),
+    });
   } catch (err) {
     next(err);
   }
 });
 
-/** POST /api/classes/:id/quizzes/:quizId/submit — { answers: [optionIndex | null, ...] }, once. */
+/* ------------------------------------------------------------------ *
+ * Faculty review of disagreements
+ * ------------------------------------------------------------------ */
+
+classQuizzesRouter.get('/class-quizzes/review', requireAuth, requireInstructor, async (req, res, next) => {
+  try {
+    await nudgeQueue();
+    const rows = await db.all(
+      `SELECT ans.*, qq.prompt, qq.model_answer, qq.key_points_json,
+              qz.public_id AS quiz_public_id, qz.title AS quiz_title, qz.topic_slug, qz.review_threshold,
+              c.public_id AS class_public_id, c.name AS class_name,
+              u.id AS student_id, u.display_name AS student_name, u.srn AS student_srn
+         FROM class_quiz_answers ans
+         JOIN class_quiz_questions qq ON qq.id = ans.question_id
+         JOIN class_quiz_attempts a ON a.id = ans.attempt_id
+         JOIN class_quizzes qz ON qz.id = a.quiz_id
+         JOIN classes c ON c.id = qz.class_id
+         JOIN users u ON u.id = a.user_id
+        WHERE ans.status IN ('needs_review', 'error') AND (? OR c.instructor_id = ?)
+        ORDER BY ans.created_at, ans.ordinal
+        LIMIT 200`,
+      req.user.role === 'admin',
+      req.user.id,
+    );
+    res.json({
+      items: rows.map((r) => ({
+        ...answerView(r),
+        lastError: r.status === 'error' ? r.last_error : null,
+        question: { prompt: r.prompt, modelAnswer: r.model_answer, keyPoints: JSON.parse(r.key_points_json || '[]') },
+        quiz: { id: r.quiz_public_id, title: r.quiz_title, topicName: topicName(r.topic_slug), reviewThreshold: r.review_threshold },
+        class: { id: r.class_public_id, name: r.class_name },
+        student: { id: r.student_id, name: r.student_name, srn: r.student_srn },
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+classQuizzesRouter.post(
+  '/class-quizzes/answers/:answerId/review',
+  requireAuth, requireInstructor,
+  validate(z.object({ score: z.number().min(0), comment: z.string().max(1000).optional().default('') })),
+  async (req, res, next) => {
+    try {
+      const row = await answerForFaculty(req, res);
+      if (!row) return undefined;
+      if (req.body.score > row.max_marks) return res.status(400).json({ error: `The mark cannot be more than ${row.max_marks}.` });
+      if (row.status === 'queued' || row.status === 'grading') {
+        return res.status(409).json({ error: 'The models are still marking this answer.' });
+      }
+      const score = Math.round(req.body.score * 2) / 2;
+      await db.run(
+        `UPDATE class_quiz_answers SET final_score = ?, status = 'reviewed', review_comment = ?, reviewed_by = ?, reviewed_at = NOW()
+          WHERE id = ?`,
+        score, req.body.comment || null, req.user.id, row.id,
+      );
+      await refreshAttempt(row.attempt_id);
+      await logActivity(req.user.id, 'class.quiz_answer_reviewed', { quiz: row.quiz_public_id, answer: row.id, score });
+      const fresh = await db.get('SELECT * FROM class_quiz_answers WHERE id = ?', row.id);
+      return res.json({ answer: answerView(fresh) });
+    } catch (err) {
+      return next(err);
+    }
+  },
+);
+
+classQuizzesRouter.post('/class-quizzes/answers/:answerId/regrade', requireAuth, requireInstructor, async (req, res, next) => {
+  try {
+    const row = await answerForFaculty(req, res);
+    if (!row) return undefined;
+    await db.run(
+      `UPDATE class_quiz_answers
+          SET status = 'queued', grade_attempts = 0, lease_until = NULL, last_error = NULL,
+              grader_a_score = NULL, grader_a_feedback = NULL, grader_b_score = NULL, grader_b_feedback = NULL,
+              average_score = NULL, final_score = NULL, review_comment = NULL, reviewed_by = NULL, reviewed_at = NULL
+        WHERE id = ?`,
+      row.id,
+    );
+    await refreshAttempt(row.attempt_id);
+    inBackground(drain(BACKGROUND_BUDGET_MS));
+    return res.json({ queued: true });
+  } catch (err) {
+    return next(err);
+  }
+});
+
+/* ------------------------------------------------------------------ *
+ * Students: take a quiz
+ * ------------------------------------------------------------------ */
+
+classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withClass, withQuiz, memberOnly, async (req, res, next) => {
+  try {
+    if (effectiveStatus(req.quiz) !== 'open') return res.status(409).json({ error: 'This quiz is closed.' });
+    await db.run(
+      'INSERT INTO class_quiz_attempts (quiz_id, user_id) VALUES (?, ?) ON CONFLICT (quiz_id, user_id) DO NOTHING',
+      req.quiz.id, req.user.id,
+    );
+    const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, req.user.id);
+    res.json(await studentView(req.quiz, await questionsOf(req.quiz.id), attempt));
+  } catch (err) {
+    next(err);
+  }
+});
+
 classQuizzesRouter.post(
   '/classes/:id/quizzes/:quizId/submit',
-  requireAuth,
-  withClass,
-  withQuiz,
-  memberOnly,
-  validate(z.object({ answers: z.array(z.number().int().min(0).max(5).nullable()).max(100) })),
+  requireAuth, withClass, withQuiz, memberOnly,
+  validate(z.object({ answers: z.array(z.string().max(6000)).max(10) })),
   async (req, res, next) => {
     try {
       const questions = await questionsOf(req.quiz.id);
       if (req.body.answers.length !== questions.length) {
-        return res.status(400).json({ error: `Expected ${questions.length} answers (use null for a skipped question).` });
+        return res.status(400).json({ error: `Expected ${questions.length} answers (send an empty string for a question you skip).` });
       }
 
       const result = await transaction(async () => {
         const now = Date.now();
-        let attempt = await db.get(
-          'SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ? FOR UPDATE',
-          req.quiz.id,
-          req.user.id,
-        );
+        let attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ? FOR UPDATE', req.quiz.id, req.user.id);
         if (attempt?.submitted_at) return { error: 409, message: 'You have already submitted this quiz.' };
-
         if (!attempt) {
-          // An untimed quiz can be answered without a separate start step.
           if (req.quiz.time_limit_minutes) return { error: 409, message: 'Start the quiz before submitting it.' };
           if (effectiveStatus(req.quiz, now) !== 'open') return { error: 409, message: 'This quiz is closed.' };
-          attempt = await db.get(
-            'INSERT INTO class_quiz_attempts (quiz_id, user_id) VALUES (?, ?) RETURNING *',
-            req.quiz.id,
-            req.user.id,
-          );
+          attempt = await db.get('INSERT INTO class_quiz_attempts (quiz_id, user_id) VALUES (?, ?) RETURNING *', req.quiz.id, req.user.id);
         }
-
-        // A quiz the faculty member closed by hand takes no more answers; a due
-        // time or time limit allows a short grace for an auto-submit in flight.
         if (req.quiz.status !== 'open') return { error: 409, message: 'This quiz is closed.' };
         const deadline = attemptDeadline(req.quiz, attempt);
         if (deadline && now > ms(deadline) + GRACE_MS) return { error: 409, message: 'Time is up for this quiz.' };
 
-        let score = 0;
-        let maxScore = 0;
-        questions.forEach((q, i) => {
-          maxScore += q.points;
-          if (req.body.answers[i] === q.correct_index) score += q.points;
-        });
-        const row = await db.get(
-          `UPDATE class_quiz_attempts SET submitted_at = NOW(), answers_json = ?, score = ?, max_score = ?
-           WHERE id = ? RETURNING *`,
-          JSON.stringify(req.body.answers),
-          score,
-          maxScore,
-          attempt.id,
+        for (const [i, q] of questions.entries()) {
+          const text = req.body.answers[i].trim();
+          // A blank answer needs no model: it is worth 0, marked at once.
+          await db.run(
+            `INSERT INTO class_quiz_answers (attempt_id, question_id, ordinal, answer, max_marks, status,
+                                             grader_a_score, grader_b_score, average_score, final_score, graded_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            attempt.id, q.id, q.ordinal, text, q.points,
+            text ? 'queued' : 'graded',
+            text ? null : 0, text ? null : 0, text ? null : 0, text ? null : 0, text ? null : new Date().toISOString(),
+          );
+        }
+        await db.run(
+          "UPDATE class_quiz_attempts SET submitted_at = NOW(), answers_json = ?, grading_status = 'grading' WHERE id = ?",
+          JSON.stringify(req.body.answers), attempt.id,
         );
-        return { attempt: row };
+        return { attemptId: attempt.id };
       });
 
       if (result.error) return res.status(result.error).json({ error: result.message });
-      await logActivity(req.user.id, 'class.quiz_submitted', {
-        class: req.class.public_id, quiz: req.quiz.public_id, score: result.attempt.score, maxScore: result.attempt.max_score,
-      });
-      return res.json(studentView(req.quiz, questions, result.attempt));
+      await refreshAttempt(result.attemptId);
+      inBackground(drain(BACKGROUND_BUDGET_MS));
+      await logActivity(req.user.id, 'class.quiz_submitted', { class: req.class.public_id, quiz: req.quiz.public_id });
+      const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE id = ?', result.attemptId);
+      return res.json(await studentView(req.quiz, questions, attempt));
     } catch (err) {
       return next(err);
     }

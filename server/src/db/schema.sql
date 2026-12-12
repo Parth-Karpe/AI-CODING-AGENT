@@ -382,11 +382,13 @@ CREATE INDEX IF NOT EXISTS idx_grading_jobs_status ON grading_jobs(status, id);
 CREATE INDEX IF NOT EXISTS idx_grading_jobs_user ON grading_jobs(user_id, id);
 
 -- ---------------------------------------------------------------------------
--- Class MCQ quizzes: a faculty member writes a multiple-choice quiz under one
--- DSA topic for one class; every member of that class may answer it once.
--- status: draft (faculty only) | open (members may answer) | closed.
--- Correct answers are sent to a student only after the quiz is closed or past
--- its due time, so they cannot be passed on while classmates are still taking it.
+-- Class quizzes: descriptive (written-answer) questions on one DSA topic.
+-- A model writes the questions (faculty review and edit them before opening
+-- the quiz); every member of the class answers once; two different models
+-- mark each answer independently. The final mark of an answer is the average
+-- of the two, unless they differ by more than the quiz's review_threshold,
+-- in which case a faculty member sets it.
+-- status: draft (faculty only) | open | closed.
 -- ---------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS class_quizzes (
   id                 SERIAL PRIMARY KEY,
@@ -398,6 +400,8 @@ CREATE TABLE IF NOT EXISTS class_quizzes (
   status             TEXT    NOT NULL DEFAULT 'draft',
   due_at             TIMESTAMPTZ,
   time_limit_minutes INTEGER,
+  review_threshold   DOUBLE PRECISION NOT NULL DEFAULT 3,
+  generator_model    TEXT,
   created_by         INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -406,29 +410,90 @@ CREATE TABLE IF NOT EXISTS class_quizzes (
 CREATE INDEX IF NOT EXISTS idx_class_quizzes_class ON class_quizzes(class_id, topic_slug);
 
 CREATE TABLE IF NOT EXISTS class_quiz_questions (
-  id            SERIAL PRIMARY KEY,
-  quiz_id       INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
-  ordinal       INTEGER NOT NULL,
-  prompt        TEXT    NOT NULL,
-  code_snippet  TEXT,
-  options_json  TEXT    NOT NULL,          -- JSON array of option strings
-  correct_index INTEGER NOT NULL,
-  explanation   TEXT    NOT NULL DEFAULT '',
-  points        INTEGER NOT NULL DEFAULT 1
+  id              SERIAL PRIMARY KEY,
+  quiz_id         INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
+  ordinal         INTEGER NOT NULL,
+  prompt          TEXT    NOT NULL,
+  model_answer    TEXT    NOT NULL DEFAULT '',
+  key_points_json TEXT    NOT NULL DEFAULT '[]',
+  points          DOUBLE PRECISION NOT NULL DEFAULT 10   -- maximum marks
 );
 
 CREATE INDEX IF NOT EXISTS idx_class_quiz_questions_quiz ON class_quiz_questions(quiz_id, ordinal);
 
 CREATE TABLE IF NOT EXISTS class_quiz_attempts (
-  id           SERIAL PRIMARY KEY,
-  quiz_id      INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
-  user_id      INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  started_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  submitted_at TIMESTAMPTZ,
-  answers_json TEXT,                       -- JSON array: chosen option index per question, null = skipped
-  score        INTEGER,
-  max_score    INTEGER,
+  id             SERIAL PRIMARY KEY,
+  quiz_id        INTEGER NOT NULL REFERENCES class_quizzes(id) ON DELETE CASCADE,
+  user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  started_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  submitted_at   TIMESTAMPTZ,
+  answers_json   TEXT,                       -- JSON array of answer texts
+  score          DOUBLE PRECISION,           -- sum of final marks, once every answer has one
+  max_score      DOUBLE PRECISION,
+  grading_status TEXT,                       -- grading | needs_review | graded
   UNIQUE (quiz_id, user_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_class_quiz_attempts_user ON class_quiz_attempts(user_id);
+
+-- One row per answer: both model marks, and the final mark.
+-- status: queued | grading | graded | needs_review | reviewed | error
+CREATE TABLE IF NOT EXISTS class_quiz_answers (
+  id                SERIAL PRIMARY KEY,
+  attempt_id        INTEGER NOT NULL REFERENCES class_quiz_attempts(id) ON DELETE CASCADE,
+  question_id       INTEGER NOT NULL REFERENCES class_quiz_questions(id) ON DELETE CASCADE,
+  ordinal           INTEGER NOT NULL,
+  answer            TEXT    NOT NULL DEFAULT '',
+  max_marks         DOUBLE PRECISION NOT NULL,
+  grader_a_model    TEXT,
+  grader_a_score    DOUBLE PRECISION,
+  grader_a_feedback TEXT,
+  grader_b_model    TEXT,
+  grader_b_score    DOUBLE PRECISION,
+  grader_b_feedback TEXT,
+  average_score     DOUBLE PRECISION,
+  final_score       DOUBLE PRECISION,
+  status            TEXT    NOT NULL DEFAULT 'queued',
+  review_comment    TEXT,
+  reviewed_by       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  reviewed_at       TIMESTAMPTZ,
+  grade_attempts    INTEGER NOT NULL DEFAULT 0,
+  lease_until       TIMESTAMPTZ,
+  last_error        TEXT,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  graded_at         TIMESTAMPTZ,
+  UNIQUE (attempt_id, question_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_class_quiz_answers_status ON class_quiz_answers(status, id);
+
+-- Databases created while quizzes were multiple-choice: move them to the
+-- descriptive shape above. No-ops once applied.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'class_quiz_questions' AND column_name = 'options_json') THEN
+    ALTER TABLE class_quizzes ADD COLUMN IF NOT EXISTS review_threshold DOUBLE PRECISION NOT NULL DEFAULT 3;
+    ALTER TABLE class_quizzes ADD COLUMN IF NOT EXISTS generator_model TEXT;
+    ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS code_snippet;
+    ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS options_json;
+    ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS correct_index;
+    ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS explanation;
+    ALTER TABLE class_quiz_questions ADD COLUMN IF NOT EXISTS model_answer TEXT NOT NULL DEFAULT '';
+    ALTER TABLE class_quiz_questions ADD COLUMN IF NOT EXISTS key_points_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS grading_status TEXT;
+  END IF;
+END $$;
+DO $$
+BEGIN
+  IF (SELECT data_type FROM information_schema.columns
+      WHERE table_name = 'class_quiz_questions' AND column_name = 'points') <> 'double precision' THEN
+    ALTER TABLE class_quiz_questions ALTER COLUMN points TYPE DOUBLE PRECISION;
+    ALTER TABLE class_quiz_questions ALTER COLUMN points SET DEFAULT 10;
+  END IF;
+  IF (SELECT data_type FROM information_schema.columns
+      WHERE table_name = 'class_quiz_attempts' AND column_name = 'score') <> 'double precision' THEN
+    ALTER TABLE class_quiz_attempts ALTER COLUMN score TYPE DOUBLE PRECISION;
+    ALTER TABLE class_quiz_attempts ALTER COLUMN max_score TYPE DOUBLE PRECISION;
+  END IF;
+END $$;

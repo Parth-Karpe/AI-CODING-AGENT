@@ -144,19 +144,26 @@ precision or an invented population percentile.
   the same moment), for an in-class pop quiz. The instructor watches a
   real-time pass-rate tally; no submission is ever blocked once the quiz
   ends, only the tally is scoped to the quiz window.
-- **Topic MCQ quizzes for a class** — a faculty member writes a
-  multiple-choice quiz (2–6 options per question, one correct, optional code
-  snippet, marks and explanation) under any of the 15 DSA topics, for one of
-  their classes. A quiz is a draft until opened; once open, every member of
-  that class can answer it **once** (from *Class quizzes* in the student
-  menu). Marking happens on the server. A quiz can have a due time (it closes
-  itself) and a per-student time limit (questions stay hidden until the
-  student presses Start, and answers are handed in automatically at zero). The
-  correct answers and explanations go to a student only after the quiz closes,
-  so they can't be passed around while classmates are still answering. Faculty
-  see every student's marks and answers, how many students picked each option,
-  and can export a CSV. Once any student has started a quiz, its questions
-  are locked, though it can still be renamed, closed, reopened or re-dated.
+- **AI topic quizzes for a class (descriptive)** — a faculty member picks
+  one of the 15 DSA topics (and a level, plus optional notes) and a small
+  hosted model writes 5 written-answer questions, each with a model answer
+  and the key points a marker should look for. The faculty member edits or
+  regenerates any question, then opens the quiz to their class. Every
+  student answers once (optional due time and per-student time limit).
+  **Two different models mark each answer** in a background queue against
+  the model answer and key points; the student sees both marks, their
+  feedback and the average. The final mark is the average — unless the two
+  differ by more than the quiz's review threshold (3 marks by default), in
+  which case the answer goes to the faculty **AI review** queue and the
+  faculty member sets the mark. Faculty can also override any mark or send
+  an answer back to the models. Model answers reach students after the quiz
+  closes. Models run on Groq by default (`GROQ_API_KEY`, free tier), or on Hugging
+  Face or a self-hosted Ollama server, and are chosen in `.env`.
+- **Attempt history per problem** — a submission's page shows every attempt
+  at that problem with a score trend and what changed since the previous
+  attempt (score, tests passed, slowest test, peak memory).
+- **Quiz results in Performance** — average quiz score, per-topic quiz
+  averages, and quizzes being marked, still to take or missed.
 - **Faculty notes** — a private, per-class note on a student, visible only
   to instructors who share a class with them, never the student.
 - **Skill-level override** — an instructor can correct a student's skill

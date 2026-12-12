@@ -1,6 +1,7 @@
 /**
  * Demo data from a class roster: one faculty account, one class per division,
- * a student account per SRN, graded submissions and class quizzes.
+ * a student account per SRN and graded submissions. (Class quizzes are
+ * written and marked by AI models, so they are created from the app.)
  *
  *   DEMO_PASSWORD=... node src/scripts/seedDemo.js [roster.csv]   create (or top up)
  *   node src/scripts/seedDemo.js --remove                delete what this script created
@@ -149,47 +150,6 @@ async function pool(items, n, fn) {
   await Promise.all(workers);
 }
 
-const QUIZZES = [
-  {
-    topic: 'arrays',
-    title: 'Arrays — Quick Check 1',
-    description: 'Five questions on array basics. One attempt, no time limit.',
-    questions: [
-      { prompt: 'What is the index of the first element of an array in Python, Java and C?', options: ['0', '1', '-1', 'It depends on the array'], correctIndex: 0, explanation: 'All three languages use zero-based indexing.' },
-      { prompt: 'What is the time complexity of reading arr[i] from an array?', options: ['O(1)', 'O(log n)', 'O(n)', 'O(n log n)'], correctIndex: 0, explanation: 'The address is computed directly from the index, so access is constant time.' },
-      { prompt: 'Inserting an element at the start of an array of n elements costs?', options: ['O(1)', 'O(n)', 'O(log n)', 'O(n²)'], correctIndex: 1, explanation: 'Every existing element has to shift one place to the right.' },
-      { prompt: 'What does this print?', codeSnippet: 'a = [3, 1, 4, 1, 5]\nprint(max(a) - min(a))', options: ['4', '5', '3', '2'], correctIndex: 0, explanation: 'max is 5 and min is 1, so 5 - 1 = 4.' },
-      { prompt: "Kadane's algorithm finds the maximum subarray sum in?", options: ['O(n)', 'O(n log n)', 'O(n²)', 'O(2ⁿ)'], correctIndex: 0, explanation: 'One pass, keeping the best sum ending at each position.' },
-    ],
-    takeRate: 0.85,
-  },
-  {
-    topic: 'sorting',
-    title: 'Sorting — Concepts',
-    description: 'Closed: students who took it can now see the answers.',
-    questions: [
-      { prompt: 'Which sort has O(n log n) worst-case time?', options: ['Merge sort', 'Quick sort', 'Bubble sort', 'Insertion sort'], correctIndex: 0, explanation: "Quick sort's worst case is O(n²); merge sort is always O(n log n)." },
-      { prompt: 'Which sort is stable?', options: ['Merge sort', 'Selection sort', 'Heap sort', 'Quick sort (in-place)'], correctIndex: 0, explanation: 'Merge sort keeps equal elements in their original order.' },
-      { prompt: 'Best case of insertion sort on an already sorted array?', options: ['O(n)', 'O(n log n)', 'O(n²)', 'O(1)'], correctIndex: 0, explanation: 'Each element is compared once and stays where it is.' },
-    ],
-    takeRate: 0.75,
-    close: true,
-  },
-  {
-    topic: 'strings',
-    title: 'Strings — Quiz 1 (timed)',
-    description: '10 minutes from when you press Start.',
-    timeLimitMinutes: 10,
-    questions: [
-      { prompt: 'In Python, strings are…', options: ['immutable', 'mutable', 'mutable only with +=', 'arrays of int'], correctIndex: 0, explanation: 'Any "change" creates a new string object.' },
-      { prompt: 'What does this print?', codeSnippet: 's = "racecar"\nprint(s == s[::-1])', options: ['True', 'False', 'racecar', 'Error'], correctIndex: 0, explanation: 'Reversing a palindrome gives the same string.' },
-      { prompt: 'Longest substring without repeating characters is usually solved with…', options: ['a sliding window', 'sorting', 'binary search', 'recursion'], correctIndex: 0, explanation: 'Grow the window on the right, shrink it from the left on a repeat.' },
-      { prompt: 'How many vowels are in "algorithm"?', options: ['3', '2', '4', '5'], correctIndex: 0, explanation: 'a, o, i.' },
-    ],
-    takeRate: 0.4,
-  },
-];
-
 /* ------------------------------------------------------------------ *
  * Remove
  * ------------------------------------------------------------------ */
@@ -334,31 +294,6 @@ async function seed(rosterFile) {
       await db.run('UPDATE users SET last_seen_at = (SELECT MAX(submitted_at) FROM submissions WHERE user_id = ?) WHERE id = ?', s.user.id, s.user.id);
       done += 1;
       process.stdout.write(`\r  students ${done}/${todo.length}, submissions graded ${graded}      `);
-    }
-
-    // ---- class quizzes ----
-    if (facultyToken) {
-      for (const [div, cls] of Object.entries(classes)) {
-        for (const quiz of QUIZZES) {
-          if (await db.get('SELECT 1 FROM class_quizzes WHERE class_id = ? AND title = ?', cls.id, quiz.title)) continue;
-          const { takeRate, close, ...body } = quiz;
-          const created = await call(`/api/classes/${cls.public_id}/quizzes`, { method: 'POST', token: facultyToken, body: { ...body, status: 'open' } });
-          const quizId = created.quiz.id;
-          const takers = students.filter((s) => s.division === div && s.level !== 'inactive' && rng(`${s.srn}:${quiz.title}`)() < takeRate);
-          await pool(takers, CONCURRENCY, async (s) => {
-            const rand = rng(`${s.srn}:${quizId}`);
-            const accuracy = { strong: 0.9, average: 0.65, weak: 0.4 }[s.level ?? 'average'];
-            const answers = quiz.questions.map((q) => (rand() < accuracy
-              ? q.correctIndex
-              : (q.correctIndex + 1 + Math.floor(rand() * (q.options.length - 1))) % q.options.length));
-            const token = await login(s.email);
-            if (quiz.timeLimitMinutes) await call(`/api/classes/${cls.public_id}/quizzes/${quizId}/start`, { method: 'POST', token, body: {} });
-            await call(`/api/classes/${cls.public_id}/quizzes/${quizId}/submit`, { method: 'POST', token, body: { answers } });
-          });
-          if (close) await call(`/api/classes/${cls.public_id}/quizzes/${quizId}`, { method: 'PATCH', token: facultyToken, body: { status: 'closed' } });
-          console.log(`  Quiz "${quiz.title}" in ${cls.name}: ${takers.length} answered${close ? ', closed' : ''}.`);
-        }
-      }
     }
 
     for (const [div, cls] of Object.entries(classes)) {
