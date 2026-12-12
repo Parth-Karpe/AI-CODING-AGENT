@@ -7,7 +7,7 @@ import { requireAuth, requireInstructor } from '../auth/index.js';
 import { isMember } from '../analytics/cohort.js';
 import { validate } from './validate.js';
 import { aiSettings, aiConfigured, AiError, AI_NOT_CONFIGURED } from '../ai/llm.js';
-import { generateQuestions } from '../ai/descriptive.js';
+import { generateQuestions, QUIZ_QUESTION_COUNT, QUESTION_MARKS } from '../ai/descriptive.js';
 import { drain, inBackground, refreshAttempt, BACKGROUND_BUDGET_MS, POLL_BUDGET_MS } from '../ai/answerQueue.js';
 
 /**
@@ -56,8 +56,12 @@ const questionSchema = z.object({
   prompt: z.string().trim().min(5).max(2000),
   modelAnswer: z.string().trim().min(5).max(5000),
   keyPoints: z.array(z.string().trim().min(1).max(300)).max(10).optional().default([]),
-  marks: z.number().min(1).max(100).optional().default(10),
+  // Every question is worth QUESTION_MARKS; a marks value sent by older clients is ignored.
+  marks: z.number().optional(),
 });
+
+/** Answers more than this many marks apart go to faculty (out of QUESTION_MARKS per question). */
+const DEFAULT_REVIEW_THRESHOLD = 1;
 
 const isoDateTime = z
   .string()
@@ -72,9 +76,9 @@ const quizSchema = z.object({
   status: z.enum(['draft', 'open']).optional().default('draft'),
   dueAt: isoDateTime,
   timeLimitMinutes: z.number().int().min(1).max(300).optional().nullable(),
-  reviewThreshold: z.number().min(0).max(100).optional().default(3),
+  reviewThreshold: z.number().min(0).max(QUESTION_MARKS).optional().default(DEFAULT_REVIEW_THRESHOLD),
   generatorModel: z.string().max(200).optional().nullable(),
-  questions: z.array(questionSchema).min(1).max(10),
+  questions: z.array(questionSchema).length(QUIZ_QUESTION_COUNT, `A quiz has exactly ${QUIZ_QUESTION_COUNT} questions.`),
 });
 
 const patchSchema = z.object({
@@ -83,7 +87,7 @@ const patchSchema = z.object({
   status: z.enum(['draft', 'open', 'closed']).optional(),
   dueAt: isoDateTime,
   timeLimitMinutes: z.number().int().min(1).max(300).optional().nullable(),
-  reviewThreshold: z.number().min(0).max(100).optional(),
+  reviewThreshold: z.number().min(0).max(QUESTION_MARKS).optional(),
 });
 
 /* ------------------------------------------------------------------ *
@@ -202,7 +206,7 @@ async function insertQuestions(quizId, questions) {
     await db.run(
       `INSERT INTO class_quiz_questions (quiz_id, ordinal, prompt, model_answer, key_points_json, points)
        VALUES (?, ?, ?, ?, ?, ?)`,
-      quizId, i + 1, q.prompt, q.modelAnswer, JSON.stringify(q.keyPoints ?? []), q.marks ?? 10,
+      quizId, i + 1, q.prompt, q.modelAnswer, JSON.stringify(q.keyPoints ?? []), QUESTION_MARKS,
     );
   }
 }
@@ -282,8 +286,23 @@ async function resultsFor(quiz, questions) {
   };
 }
 
-/** The quiz as a student sees it. */
-async function studentView(quiz, questions, attempt) {
+/**
+ * The order one student sees a quiz's questions in: the same questions for
+ * everyone, shuffled per student. Derived from the quiz and the student, so it
+ * stays the same across reloads and devices without being stored.
+ */
+function shuffledFor(quiz, userId, questions) {
+  const seed = crypto.createHash('sha256').update(`${quiz.public_id}:${userId}`).digest();
+  const out = [...questions];
+  for (let i = out.length - 1; i > 0; i -= 1) {
+    const j = seed.readUInt32BE((i * 4) % (seed.length - 3)) % (i + 1);
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+/** The quiz as a student sees it, questions in that student's own order. */
+async function studentView(quiz, questions, attempt, userId) {
   const status = effectiveStatus(quiz);
   const submitted = Boolean(attempt?.submitted_at);
   const revealModel = submitted && status === 'closed';
@@ -305,10 +324,11 @@ async function studentView(quiz, questions, attempt) {
       : null,
     modelAnswersRevealed: revealModel,
     questions: showQuestions
-      ? questions.map((q) => {
+      ? shuffledFor(quiz, userId, questions).map((q, i) => {
           const a = answers.find((x) => x.question_id === q.id);
           return {
-            ordinal: q.ordinal,
+            number: i + 1, // position in this student's paper
+            ordinal: q.ordinal, // the question's own number; answers are sent against it
             prompt: q.prompt,
             marks: q.points,
             ...(revealModel ? { modelAnswer: q.model_answer, keyPoints: JSON.parse(q.key_points_json || '[]') } : {}),
@@ -362,7 +382,7 @@ classQuizzesRouter.post(
     topic: z.enum(TOPIC_SLUGS),
     difficulty: z.enum(['easy', 'medium', 'hard']).optional().default('medium'),
     notes: z.string().max(500).optional().default(''),
-    count: z.number().int().min(1).max(10).optional().default(5),
+    count: z.number().int().min(1).max(QUIZ_QUESTION_COUNT).optional().default(QUIZ_QUESTION_COUNT),
     avoid: z.array(z.string().max(2000)).max(20).optional().default([]),
   })),
   async (req, res, next) => {
@@ -512,7 +532,7 @@ classQuizzesRouter.get('/classes/:id/quizzes/:quizId', requireAuth, withClass, w
     }
     const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, req.user.id);
     if (attempt?.grading_status === 'grading') await nudgeQueue();
-    return res.json({ role: 'member', class: { id: req.class.public_id, name: req.class.name }, ...(await studentView(req.quiz, questions, attempt)) });
+    return res.json({ role: 'member', class: { id: req.class.public_id, name: req.class.name }, ...(await studentView(req.quiz, questions, attempt, req.user.id)) });
   } catch (err) {
     return next(err);
   }
@@ -756,7 +776,7 @@ classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withC
       req.quiz.id, req.user.id,
     );
     const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ?', req.quiz.id, req.user.id);
-    res.json(await studentView(req.quiz, await questionsOf(req.quiz.id), attempt));
+    res.json(await studentView(req.quiz, await questionsOf(req.quiz.id), attempt, req.user.id));
   } catch (err) {
     next(err);
   }
@@ -765,13 +785,26 @@ classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withC
 classQuizzesRouter.post(
   '/classes/:id/quizzes/:quizId/submit',
   requireAuth, withClass, withQuiz, memberOnly,
-  validate(z.object({ answers: z.array(z.string().max(6000)).max(10) })),
+  // Either [{ ordinal, answer }] (any order: students see their own shuffled
+  // order), or plain strings in question-number order.
+  validate(z.object({
+    answers: z.union([
+      z.array(z.object({ ordinal: z.number().int().min(1), answer: z.string().max(6000) })).max(10),
+      z.array(z.string().max(6000)).max(10),
+    ]),
+  })),
   async (req, res, next) => {
     try {
       const questions = await questionsOf(req.quiz.id);
-      if (req.body.answers.length !== questions.length) {
-        return res.status(400).json({ error: `Expected ${questions.length} answers (send an empty string for a question you skip).` });
+      const byOrdinal = new Map();
+      for (const [i, a] of req.body.answers.entries()) {
+        if (typeof a === 'string') byOrdinal.set(questions[i]?.ordinal, a);
+        else byOrdinal.set(a.ordinal, a.answer);
       }
+      if (req.body.answers.length !== questions.length || questions.some((q) => !byOrdinal.has(q.ordinal))) {
+        return res.status(400).json({ error: `Expected one answer for each of the ${questions.length} questions (send an empty string for a question you skip).` });
+      }
+      const answerTexts = questions.map((q) => byOrdinal.get(q.ordinal));
 
       const result = await transaction(async () => {
         const now = Date.now();
@@ -787,7 +820,7 @@ classQuizzesRouter.post(
         if (deadline && now > ms(deadline) + GRACE_MS) return { error: 409, message: 'Time is up for this quiz.' };
 
         for (const [i, q] of questions.entries()) {
-          const text = req.body.answers[i].trim();
+          const text = answerTexts[i].trim();
           // A blank answer needs no model: it is worth 0, marked at once.
           await db.run(
             `INSERT INTO class_quiz_answers (attempt_id, question_id, ordinal, answer, max_marks, status,
@@ -800,7 +833,7 @@ classQuizzesRouter.post(
         }
         await db.run(
           "UPDATE class_quiz_attempts SET submitted_at = NOW(), answers_json = ?, grading_status = 'grading' WHERE id = ?",
-          JSON.stringify(req.body.answers), attempt.id,
+          JSON.stringify(answerTexts), attempt.id,
         );
         return { attemptId: attempt.id };
       });
@@ -810,7 +843,7 @@ classQuizzesRouter.post(
       inBackground(drain(BACKGROUND_BUDGET_MS));
       await logActivity(req.user.id, 'class.quiz_submitted', { class: req.class.public_id, quiz: req.quiz.public_id });
       const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE id = ?', result.attemptId);
-      return res.json(await studentView(req.quiz, questions, attempt));
+      return res.json(await studentView(req.quiz, questions, attempt, req.user.id));
     } catch (err) {
       return next(err);
     }

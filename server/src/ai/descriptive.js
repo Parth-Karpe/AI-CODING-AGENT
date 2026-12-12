@@ -5,6 +5,10 @@ import { chat, extractJson, aiSettings, AiError } from './llm.js';
  * students' answers to them.
  */
 
+/** Every class quiz: this many questions, each worth this many marks. */
+export const QUIZ_QUESTION_COUNT = 5;
+export const QUESTION_MARKS = 2;
+
 const clean = (s, max) => String(s ?? '').replace(/\s+\n/g, '\n').trim().slice(0, max);
 
 function normaliseQuestion(q) {
@@ -14,7 +18,7 @@ function normaliseQuestion(q) {
   if (typeof keyPoints === 'string') keyPoints = keyPoints.split(/\n|;/);
   keyPoints = (Array.isArray(keyPoints) ? keyPoints : []).map((k) => clean(k, 300)).filter(Boolean).slice(0, 8);
   if (question.length < 10 || modelAnswer.length < 10) return null;
-  return { prompt: question, modelAnswer, keyPoints, marks: 10 };
+  return { prompt: question, modelAnswer, keyPoints, marks: QUESTION_MARKS };
 }
 
 const DIFFICULTY_HINT = {
@@ -27,19 +31,19 @@ const DIFFICULTY_HINT = {
  * Ask the generator model for `count` descriptive questions on a topic.
  * `avoid` is a list of question texts the new ones must not repeat.
  */
-export async function generateQuestions({ topicName, count = 5, difficulty = 'medium', notes = '', avoid = [] }) {
+export async function generateQuestions({ topicName, count = QUIZ_QUESTION_COUNT, difficulty = 'medium', notes = '', avoid = [] }) {
   const { models } = aiSettings();
   const system = 'You are an experienced university lecturer who writes clear written-answer exam questions on data structures and algorithms. You reply with JSON only.';
   const user = [
     '<<GENERATE>>',
     `TOPIC: ${topicName}`,
     `COUNT: ${count}`,
-    `Write ${count} descriptive questions on the topic above for undergraduate computer science students.`,
+    `Write ${count} short descriptive questions on the topic above for undergraduate computer science students. Each question is worth ${QUESTION_MARKS} marks.`,
     `Level: ${difficulty} (${DIFFICULTY_HINT[difficulty] ?? DIFFICULTY_HINT.medium}).`,
-    'Each question must be answerable in 4-8 sentences in plain text (no code required, though short pseudo-code is fine). Cover different sub-topics; do not repeat yourself.',
+    'Each question must be answerable in 2-4 sentences of plain text (no code), as fits a 2-mark question: one clear idea to explain, define, compare or justify. Cover different sub-topics; do not repeat yourself.',
     notes ? `Faculty notes to follow: ${clean(notes, 500)}` : '',
     avoid.length ? `Do NOT repeat or paraphrase these existing questions:\n- ${avoid.map((a) => clean(a, 300)).join('\n- ')}` : '',
-    'For each question give a model answer (what a full-marks answer contains) and 3-5 key points a marker should look for.',
+    'For each question give a short model answer (what a full-marks answer contains, 2-4 sentences) and 2-3 key points a marker should look for; together they are worth the 2 marks.',
     'Reply with exactly this JSON shape and nothing else:',
     '{"questions":[{"question":"...","modelAnswer":"...","keyPoints":["...","..."]}]}',
   ].filter(Boolean).join('\n');
@@ -49,7 +53,7 @@ export async function generateQuestions({ topicName, count = 5, difficulty = 'me
     const text = await chat({
       model: models.generator,
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
-      maxTokens: 400 * count + 300,
+      maxTokens: 300 * count + 300,
       temperature: 0.7,
     });
     const json = extractJson(text);
@@ -86,7 +90,7 @@ export async function gradeAnswer({ model, question, modelAnswer, keyPoints, max
     '<student_answer>',
     clean(answer, 6000),
     '</student_answer>',
-    `Give a score from 0 to ${maxMarks} (half marks allowed) for how well the student answer covers the key points correctly. Wrong statements lose marks; length alone earns nothing.`,
+    `Give a score from 0 to ${maxMarks} (half marks allowed) for how well the student answer covers the key points correctly: full marks when every key point is correct, part marks in proportion to the key points covered, 0 when none is or the answer is off-topic. Wrong statements lose marks; length alone earns nothing.`,
     'Reply with exactly: {"score": <number>, "feedback": "<one or two sentences for the student>"}',
   ].join('\n');
 

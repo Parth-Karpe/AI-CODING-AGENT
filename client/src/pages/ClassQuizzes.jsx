@@ -202,6 +202,10 @@ export function ClassQuizzesCard({ classId }) {
  * Faculty: generate and edit a quiz
  * ==================================================================== */
 
+/** Every quiz: 5 questions of 2 marks each (the server enforces the same). */
+const QUESTION_COUNT = 5;
+const QUESTION_MARKS = 2;
+
 export function QuizEditor() {
   const { id, quizId } = useParams();
   const [params] = useSearchParams();
@@ -211,7 +215,7 @@ export function QuizEditor() {
   const [meta, setMeta] = useState(null);
   const [form, setForm] = useState({
     topic: params.get('topic') ?? '', title: '', description: '', difficulty: 'medium', notes: '',
-    dueAt: '', timeLimitMinutes: '', reviewThreshold: 3, generatorModel: null, questions: [],
+    dueAt: '', timeLimitMinutes: '', reviewThreshold: 1, generatorModel: null, questions: [],
   });
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState(null);
@@ -229,7 +233,7 @@ export function QuizEditor() {
           topic: r.quiz.topic, title: r.quiz.title, description: r.quiz.description ?? '',
           dueAt: toLocalInput(r.quiz.dueAt), timeLimitMinutes: r.quiz.timeLimitMinutes ?? '',
           reviewThreshold: r.quiz.reviewThreshold, generatorModel: r.quiz.generatorModel, storedStatus: r.quiz.storedStatus,
-          questions: r.questions.map((q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: q.keyPoints.join('\n'), marks: q.marks })),
+          questions: r.questions.map((q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: q.keyPoints.join('\n') })),
         }));
         setLoaded(true);
       })
@@ -238,7 +242,7 @@ export function QuizEditor() {
 
   const set = (patch) => setForm((f) => ({ ...f, ...patch }));
   const setQ = (i, patch) => setForm((f) => ({ ...f, questions: f.questions.map((q, j) => (j === i ? { ...q, ...patch } : q)) }));
-  const toForm = (q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: (q.keyPoints ?? []).join('\n'), marks: q.marks ?? 10 });
+  const toForm = (q) => ({ prompt: q.prompt, modelAnswer: q.modelAnswer, keyPoints: (q.keyPoints ?? []).join('\n') });
   const topicName = meta?.topics.find((t) => t.slug === form.topic)?.name ?? '';
 
   const generate = async () => {
@@ -246,7 +250,7 @@ export function QuizEditor() {
     setError(null);
     try {
       const r = await api(`/classes/${id}/quizzes/generate`, {
-        method: 'POST', body: { topic: form.topic, difficulty: form.difficulty, notes: form.notes, count: 5 },
+        method: 'POST', body: { topic: form.topic, difficulty: form.difficulty, notes: form.notes, count: QUESTION_COUNT },
       });
       set({ questions: r.questions.map(toForm), generatorModel: r.model, title: form.title || `${topicName} — descriptive quiz` });
     } catch (e) {
@@ -283,7 +287,7 @@ export function QuizEditor() {
       generatorModel: form.generatorModel,
       questions: form.questions.map((q) => ({
         prompt: q.prompt.trim(), modelAnswer: q.modelAnswer.trim(),
-        keyPoints: q.keyPoints.split('\n').map((k) => k.trim()).filter(Boolean), marks: Number(q.marks) || 10,
+        keyPoints: q.keyPoints.split('\n').map((k) => k.trim()).filter(Boolean),
       })),
     };
     try {
@@ -314,11 +318,12 @@ export function QuizEditor() {
   if (!form.topic) problems.push('Choose a topic.');
   if (!form.title.trim()) problems.push('Give the quiz a title.');
   if (form.questions.length === 0) problems.push('Generate the questions first.');
+  else if (form.questions.length !== QUESTION_COUNT) problems.push(`A quiz has exactly ${QUESTION_COUNT} questions.`);
   form.questions.forEach((q, i) => {
     if (q.prompt.trim().length < 5) problems.push(`Question ${i + 1} is empty.`);
     if (q.modelAnswer.trim().length < 5) problems.push(`Question ${i + 1} needs a model answer: the grading models mark against it.`);
   });
-  const total = form.questions.reduce((s, q) => s + (Number(q.marks) || 0), 0);
+  const total = form.questions.length * QUESTION_MARKS;
 
   return (
     <div className="page" style={{ maxWidth: 920 }}>
@@ -328,7 +333,7 @@ export function QuizEditor() {
         <p>
           The question model is <span className="mono">{shortModel(meta.ai.models.generator)}</span>; answers are marked by{' '}
           <span className="mono">{shortModel(meta.ai.models.graderA)}</span> and <span className="mono">{shortModel(meta.ai.models.graderB)}</span>.
-          Check every question and model answer before opening the quiz: the graders mark against the model answer and key points.
+          A quiz has 5 questions of 2 marks each; every student gets the same questions in their own shuffled order. Check every question and model answer before opening the quiz: the graders mark against the model answer and key points.
         </p>
       </div>
 
@@ -355,7 +360,7 @@ export function QuizEditor() {
           <input id="qz-notes" value={form.notes} maxLength={500} onChange={(e) => set({ notes: e.target.value })} />
         </div>
         <button className="primary" disabled={!form.topic || busy != null} onClick={generate}>
-          {busy === 'generate' ? <span className="spin" /> : null} {form.questions.length ? 'Regenerate all 5 questions' : 'Generate 5 questions'}
+          {busy === 'generate' ? <span className="spin" /> : null} {form.questions.length ? `Regenerate all ${QUESTION_COUNT} questions` : `Generate ${QUESTION_COUNT} questions`}
         </button>
         {busy === 'generate' ? <span style={{ marginLeft: 10, color: 'var(--text-faint)', fontSize: 12.5 }}>The model is writing… this can take up to a minute.</span> : null}
       </div>
@@ -367,12 +372,10 @@ export function QuizEditor() {
           <div className="row between" style={{ marginBottom: 8 }}>
             <h3 style={{ margin: 0 }}>Question {i + 1}</h3>
             <div className="row" style={{ gap: 6 }}>
-              <label htmlFor={`qz-m-${i}`} style={{ fontSize: 12, color: 'var(--text-faint)' }}>Marks</label>
-              <input id={`qz-m-${i}`} type="number" min={1} max={100} value={q.marks} onChange={(e) => setQ(i, { marks: e.target.value })} style={{ width: 64 }} />
+              <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{QUESTION_MARKS} marks</span>
               <button className="sm ghost" disabled={busy != null} onClick={() => regenerateOne(i)}>
                 {busy === i ? <span className="spin" /> : null} Regenerate
               </button>
-              <button className="sm ghost" disabled={form.questions.length === 1} onClick={() => set({ questions: form.questions.filter((_, j) => j !== i) })}>Remove</button>
             </div>
           </div>
           <div className="field">
@@ -399,7 +402,7 @@ export function QuizEditor() {
             </div>
             <div className="field">
               <label htmlFor="qz-th">Send to faculty review when the two models differ by more than (marks)</label>
-              <input id="qz-th" type="number" min={0} max={100} step={0.5} value={form.reviewThreshold} onChange={(e) => set({ reviewThreshold: e.target.value })} />
+              <input id="qz-th" type="number" min={0} max={QUESTION_MARKS} step={0.5} value={form.reviewThreshold} onChange={(e) => set({ reviewThreshold: e.target.value })} />
             </div>
           </div>
           <div className="field">
@@ -528,7 +531,7 @@ export function QuizResults() {
           <button className="sm" disabled={busy || due === toLocalInput(quiz.dueAt)} onClick={() => patch({ dueAt: fromLocalInput(due) })}>Save due date</button>
           <div className="field" style={{ margin: '0 0 0 18px' }}>
             <label htmlFor="qr-th">Review when models differ by more than</label>
-            <input id="qr-th" type="number" min={0} step={0.5} value={threshold} onChange={(e) => setThreshold(e.target.value)} style={{ width: 90 }} />
+            <input id="qr-th" type="number" min={0} max={QUESTION_MARKS} step={0.5} value={threshold} onChange={(e) => setThreshold(e.target.value)} style={{ width: 90 }} />
           </div>
           <button className="sm" disabled={busy || Number(threshold) === quiz.reviewThreshold} onClick={() => patch({ reviewThreshold: Number(threshold) })}>Apply threshold</button>
         </div>
@@ -853,7 +856,9 @@ export function TakeQuiz() {
     submittedRef.current = true;
     setBusy(true); setError(null);
     try {
-      accept(await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body: { answers } }));
+      // Questions are in this student's own shuffled order: send each answer against its question.
+      const body = { answers: data.questions.map((q, i) => ({ ordinal: q.ordinal, answer: answers[i] ?? '' })) };
+      accept(await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body }));
       localStorage.removeItem(draftKey);
     } catch (e) {
       submittedRef.current = false;
@@ -910,13 +915,13 @@ export function TakeQuiz() {
       {data.questions ? data.questions.map((q, i) => (
         <div className="quiz-item" key={q.ordinal}>
           <div className="row" style={{ gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
-            <span className="quiz-n">{q.ordinal}</span>
+            <span className="quiz-n">{q.number ?? q.ordinal}</span>
             <div style={{ flex: 1, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
             <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.marks} marks</span>
           </div>
           {taking ? (
             <>
-              <textarea rows={6} maxLength={6000} value={answers[i] ?? ''} onChange={(e) => write(i, e.target.value)} placeholder="Write your answer in plain text." aria-label={`Answer to question ${q.ordinal}`} />
+              <textarea rows={6} maxLength={6000} value={answers[i] ?? ''} onChange={(e) => write(i, e.target.value)} placeholder="Write your answer in plain text." aria-label={`Answer to question ${q.number ?? q.ordinal}`} />
               <div style={{ textAlign: 'right', fontSize: 11.5, color: 'var(--text-faint)' }}>{(answers[i] ?? '').trim().split(/\s+/).filter(Boolean).length} words</div>
             </>
           ) : q.result ? (

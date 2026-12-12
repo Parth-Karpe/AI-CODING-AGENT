@@ -400,7 +400,7 @@ CREATE TABLE IF NOT EXISTS class_quizzes (
   status             TEXT    NOT NULL DEFAULT 'draft',
   due_at             TIMESTAMPTZ,
   time_limit_minutes INTEGER,
-  review_threshold   DOUBLE PRECISION NOT NULL DEFAULT 3,
+  review_threshold   DOUBLE PRECISION NOT NULL DEFAULT 1,
   generator_model    TEXT,
   created_by         INTEGER REFERENCES users(id) ON DELETE SET NULL,
   created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -473,7 +473,7 @@ DO $$
 BEGIN
   IF EXISTS (SELECT 1 FROM information_schema.columns
              WHERE table_name = 'class_quiz_questions' AND column_name = 'options_json') THEN
-    ALTER TABLE class_quizzes ADD COLUMN IF NOT EXISTS review_threshold DOUBLE PRECISION NOT NULL DEFAULT 3;
+    ALTER TABLE class_quizzes ADD COLUMN IF NOT EXISTS review_threshold DOUBLE PRECISION NOT NULL DEFAULT 1;
     ALTER TABLE class_quizzes ADD COLUMN IF NOT EXISTS generator_model TEXT;
     ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS code_snippet;
     ALTER TABLE class_quiz_questions DROP COLUMN IF EXISTS options_json;

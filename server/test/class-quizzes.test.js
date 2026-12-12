@@ -44,6 +44,9 @@ async function waitForMarks(path, token) {
   throw new Error('marking did not finish');
 }
 
+/** A student's view lists questions in their own order; index them by the question's own number. */
+const byOrdinal = (r) => Object.fromEntries(r.body.questions.map((q) => [q.ordinal, q]));
+
 let faculty;
 let otherFaculty;
 let s1;
@@ -94,7 +97,7 @@ describe('descriptive class quizzes', () => {
     const questions = generated.questions.map((q, i) => (i === 0 ? { ...q, prompt: 'What is a binary search tree? Explain its ordering property.' } : q));
     const r = await call(`/api/classes/${cls.id}/quizzes`, {
       method: 'POST', token: faculty.token,
-      body: { topic: 'trees', title: 'Trees descriptive 1', status: 'draft', reviewThreshold: 3, generatorModel: generated.model, questions },
+      body: { topic: 'trees', title: 'Trees descriptive 1', status: 'draft', reviewThreshold: 1, generatorModel: generated.model, questions },
     });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     quizId = r.body.quiz.id;
@@ -103,7 +106,21 @@ describe('descriptive class quizzes', () => {
 
     const full = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: faculty.token });
     assert.equal(full.body.questions[0].prompt, 'What is a binary search tree? Explain its ordering property.');
-    assert.equal(full.body.questions[0].marks, 10);
+    assert.equal(full.body.questions[0].marks, 2);
+    assert.equal(full.body.quiz.reviewThreshold, 1);
+  });
+
+  test('a quiz has exactly 5 questions of 2 marks; the threshold is at most 2', async () => {
+    const post = (body) => call(`/api/classes/${cls.id}/quizzes`, { method: 'POST', token: faculty.token, body: { topic: 'trees', title: 'x', ...body } });
+    assert.equal((await post({ questions: generated.questions.slice(0, 4) })).status, 400);
+    assert.equal((await post({ questions: [...generated.questions, generated.questions[0]] })).status, 400);
+    assert.equal((await post({ questions: generated.questions, reviewThreshold: 3 })).status, 400);
+    const tenMarks = await post({ status: 'draft', questions: generated.questions.map((q) => ({ ...q, marks: 10 })) });
+    assert.equal(tenMarks.status, 201);
+    const full = await call(`/api/classes/${cls.id}/quizzes/${tenMarks.body.quiz.id}`, { token: faculty.token });
+    assert.deepEqual(full.body.questions.map((q) => q.marks), [2, 2, 2, 2, 2]);
+    assert.equal(full.body.quiz.reviewThreshold, 1);
+    assert.equal((await call(`/api/classes/${cls.id}/quizzes/${tenMarks.body.quiz.id}`, { method: 'DELETE', token: faculty.token })).status, 200);
   });
 
   test('once open, members see the questions without the model answers; outsiders see nothing', async () => {
@@ -111,17 +128,37 @@ describe('descriptive class quizzes', () => {
     const r = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s1.token });
     assert.equal(r.status, 200);
     assert.equal(r.body.questions.length, 5);
+    assert.deepEqual(r.body.questions.map((q) => q.number), [1, 2, 3, 4, 5]);
     assert.ok(!JSON.stringify(r.body).includes('A good answer about'));
+    assert.equal(r.body.quiz.maxScore, 10);
     assert.equal((await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: outsider.token })).status, 404);
   });
 
+  test('every student gets the same questions, each in their own fixed order', async () => {
+    const orderOf = async (who) => (await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: who.token })).body.questions.map((q) => q.ordinal);
+    const a1 = await orderOf(s1);
+    assert.deepEqual(await orderOf(s1), a1, 'the same student always sees the same order');
+    assert.deepEqual([...a1].sort(), [1, 2, 3, 4, 5]);
+    // Across many students the order varies (the chance 12 students all match is negligible).
+    const orders = new Set([a1.join()]);
+    for (let i = 0; i < 12; i += 1) {
+      const s = await register(`dq-shuffle${i}`);
+      await call('/api/classes/join', { method: 'POST', token: s.token, body: { code: cls.joinCode } });
+      const o = await orderOf(s);
+      assert.deepEqual([...o].sort(), [1, 2, 3, 4, 5]);
+      orders.add(o.join());
+      await call(`/api/classes/${cls.id}/membership`, { method: 'DELETE', token: s.token });
+    }
+    assert.ok(orders.size > 1, 'students see different orders');
+  });
+
   test('two graders mark each answer; the final mark is their average', async () => {
-    const answers = [
-      'one two three four five six seven eight', // 8 words -> 4 from both
-      'a b c d e f g h i j k l m n o p q r s t u v', // 22 words -> capped at 10
+    const answers = [ // plain strings: in question-number order
+      'one two', // 2 words -> 1 from both
+      'a b c d e f g h i j k l m n o p q r s t u v', // 22 words -> capped at 2
       '', // blank -> 0 without asking a model
-      'DISAGREE this answer splits the graders', // A gives 10, B gives 0 -> review
-      'short answer', // 2 words -> 1
+      'DISAGREE this answer splits the graders', // A gives 2, B gives 0 -> review
+      'short', // 1 word -> 0.5
     ];
     const sub = await call(`/api/classes/${cls.id}/quizzes/${quizId}/submit`, { method: 'POST', token: s1.token, body: { answers } });
     assert.equal(sub.status, 200, JSON.stringify(sub.body));
@@ -129,18 +166,20 @@ describe('descriptive class quizzes', () => {
     assert.ok(['grading', 'needs_review'].includes(sub.body.attempt.gradingStatus));
 
     const r = await waitForMarks(`/api/classes/${cls.id}/quizzes/${quizId}`, s1.token);
-    const res = r.body.questions.map((q) => q.result);
-    assert.equal(res[0].graderA.score, 4);
-    assert.equal(res[0].graderB.score, 4);
-    assert.equal(res[0].finalScore, 4);
-    assert.equal(res[1].finalScore, 10);
-    assert.equal(res[2].finalScore, 0);
-    assert.equal(res[2].status, 'graded');
-    assert.equal(res[3].graderA.score, 10);
-    assert.equal(res[3].graderB.score, 0);
-    assert.equal(res[3].average, 5);
-    assert.equal(res[3].status, 'needs_review');
-    assert.equal(res[3].finalScore, null);
+    const q = byOrdinal(r);
+    assert.equal(q[1].result.graderA.score, 1);
+    assert.equal(q[1].result.graderB.score, 1);
+    assert.equal(q[1].result.finalScore, 1);
+    assert.equal(q[1].result.answer, 'one two');
+    assert.equal(q[2].result.finalScore, 2);
+    assert.equal(q[3].result.finalScore, 0);
+    assert.equal(q[3].result.status, 'graded');
+    assert.equal(q[4].result.graderA.score, 2);
+    assert.equal(q[4].result.graderB.score, 0);
+    assert.equal(q[4].result.average, 1);
+    assert.equal(q[4].result.status, 'needs_review');
+    assert.equal(q[4].result.finalScore, null);
+    assert.equal(q[5].result.finalScore, 0.5);
     assert.equal(r.body.attempt.gradingStatus, 'needs_review');
     assert.equal(r.body.attempt.score, null);
 
@@ -157,29 +196,29 @@ describe('descriptive class quizzes', () => {
     assert.equal(q.status, 200);
     const item = q.body.items.find((i) => i.quiz.id === quizId);
     assert.ok(item, JSON.stringify(q.body));
-    assert.equal(item.difference, 10);
+    assert.equal(item.difference, 2);
     assert.match(item.answer, /DISAGREE/);
 
-    assert.equal((await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: otherFaculty.token, body: { score: 6 } })).status, 404);
-    assert.equal((await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: faculty.token, body: { score: 11 } })).status, 400);
-    const ok = await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: faculty.token, body: { score: 6, comment: 'Partly right.' } });
+    assert.equal((await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: otherFaculty.token, body: { score: 1.5 } })).status, 404);
+    assert.equal((await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: faculty.token, body: { score: 3 } })).status, 400);
+    const ok = await call(`/api/class-quizzes/answers/${item.id}/review`, { method: 'POST', token: faculty.token, body: { score: 1.5, comment: 'Partly right.' } });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
-    assert.equal(ok.body.answer.finalScore, 6);
+    assert.equal(ok.body.answer.finalScore, 1.5);
     assert.equal(ok.body.answer.status, 'reviewed');
 
     const r = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s1.token });
     assert.equal(r.body.attempt.gradingStatus, 'graded');
-    assert.equal(r.body.attempt.score, 4 + 10 + 0 + 6 + 1);
-    assert.equal(r.body.attempt.maxScore, 50);
-    assert.equal(r.body.questions[3].result.reviewComment, 'Partly right.');
+    assert.equal(r.body.attempt.score, 1 + 2 + 0 + 1.5 + 0.5);
+    assert.equal(r.body.attempt.maxScore, 10);
+    assert.equal(byOrdinal(r)[4].result.reviewComment, 'Partly right.');
   });
 
   test('faculty results, one student\'s answers, and the CSV', async () => {
     const r = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: faculty.token });
     assert.equal(r.body.results.summary.submitted, 1);
-    assert.equal(r.body.results.summary.averagePercent, 42);
+    assert.equal(r.body.results.summary.averagePercent, 50);
     const row = r.body.results.students.find((s) => s.id === s1.id);
-    assert.equal(row.score, 21);
+    assert.equal(row.score, 5);
 
     const one = await call(`/api/classes/${cls.id}/quizzes/${quizId}/students/${s1.id}`, { token: faculty.token });
     assert.equal(one.status, 200);
@@ -187,20 +226,27 @@ describe('descriptive class quizzes', () => {
     assert.ok(one.body.questions[3].modelAnswer);
 
     const csv = await call(`/api/classes/${cls.id}/quizzes/${quizId}/results.csv`, { token: faculty.token });
-    assert.match(csv.text, /dq-s1.*,graded,21,50,42,/);
+    assert.match(csv.text, /dq-s1.*,graded,5,10,50,/);
   });
 
   test('raising the threshold clears flags that no longer apply; questions lock once started', async () => {
-    const answers = ['DISAGREE again', 'x', 'y', 'z', 'w'];
-    await call(`/api/classes/${cls.id}/quizzes/${quizId}/submit`, { method: 'POST', token: s2.token, body: { answers } });
+    // As the app sends them: each answer against its question, in the student's shuffled order.
+    const paper = (await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s2.token })).body.questions;
+    const text = { 1: 'DISAGREE again', 2: 'x', 3: 'y', 4: 'z', 5: 'w' };
+    const sub = await call(`/api/classes/${cls.id}/quizzes/${quizId}/submit`, {
+      method: 'POST', token: s2.token, body: { answers: paper.map((q) => ({ ordinal: q.ordinal, answer: text[q.ordinal] })) },
+    });
+    assert.equal(sub.status, 200, JSON.stringify(sub.body));
     let r = await waitForMarks(`/api/classes/${cls.id}/quizzes/${quizId}`, s2.token);
-    assert.equal(r.body.questions[0].result.status, 'needs_review');
+    for (const [ord, t] of Object.entries(text)) assert.equal(byOrdinal(r)[ord].result.answer, t);
+    assert.equal(byOrdinal(r)[1].result.status, 'needs_review');
 
-    const p = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { method: 'PATCH', token: faculty.token, body: { reviewThreshold: 10 } });
+    assert.equal((await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { method: 'PATCH', token: faculty.token, body: { reviewThreshold: 3 } })).status, 400);
+    const p = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { method: 'PATCH', token: faculty.token, body: { reviewThreshold: 2 } });
     assert.equal(p.status, 200);
     r = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s2.token });
-    assert.equal(r.body.questions[0].result.status, 'graded');
-    assert.equal(r.body.questions[0].result.finalScore, 5);
+    assert.equal(byOrdinal(r)[1].result.status, 'graded');
+    assert.equal(byOrdinal(r)[1].result.finalScore, 1);
     assert.equal(r.body.attempt.gradingStatus, 'graded');
 
     const put = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, {
@@ -215,7 +261,7 @@ describe('descriptive class quizzes', () => {
     assert.equal(r.body.modelAnswersRevealed, true);
     assert.ok(r.body.questions[1].modelAnswer);
     const mine = await call('/api/class-quizzes/mine', { token: s1.token });
-    assert.equal(mine.body.quizzes.find((q) => q.id === quizId).attempt.score, 21);
+    assert.equal(mine.body.quizzes.find((q) => q.id === quizId).attempt.score, 5);
   });
 
   test('regrade sends an answer back to the models', async () => {
@@ -224,6 +270,6 @@ describe('descriptive class quizzes', () => {
     const r = await call(`/api/class-quizzes/answers/${answerId}/regrade`, { method: 'POST', token: faculty.token, body: {} });
     assert.equal(r.status, 200);
     const after = await waitForMarks(`/api/classes/${cls.id}/quizzes/${quizId}`, s1.token);
-    assert.equal(after.body.questions[0].result.finalScore, 4);
+    assert.equal(byOrdinal(after)[1].result.finalScore, 1);
   });
 });

@@ -146,14 +146,16 @@ precision or an invented population percentile.
   ends, only the tally is scoped to the quiz window.
 - **AI topic quizzes for a class (descriptive)** — a faculty member picks
   one of the 15 DSA topics (and a level, plus optional notes) and a small
-  hosted model writes 5 written-answer questions, each with a model answer
+  hosted model writes 5 short written-answer questions of 2 marks each (10 in
+  all), each with a model answer
   and the key points a marker should look for. The faculty member edits or
   regenerates any question, then opens the quiz to their class. Every
-  student answers once (optional due time and per-student time limit).
+  student answers once (optional due time and per-student time limit); all
+  get the same 5 questions, each student in their own shuffled order.
   **Two different models mark each answer** in a background queue against
   the model answer and key points; the student sees both marks, their
   feedback and the average. The final mark is the average — unless the two
-  differ by more than the quiz's review threshold (3 marks by default), in
+  differ by more than the quiz's review threshold (1 mark by default), in
   which case the answer goes to the faculty **AI review** queue and the
   faculty member sets the mark. Faculty can also override any mark or send
   an answer back to the models. Model answers reach students after the quiz
