@@ -226,8 +226,6 @@ precision or an invented population percentile.
   Monday (UTC), plus a consistency goal.
 - **Resumable timed work** — the countdown is anchored to the server clock;
   a refresh or crash resumes exactly, with the saved draft restored.
-- **Anonymous peer review** — review other solutions only after solving the
-  problem yourself; reviewer and author never see each other.
 
 ## Administration additions
 
@@ -361,7 +359,7 @@ Three roles, three separate workspaces — not one app with links hidden.
 | | Student | Faculty | Administrator |
 |---|---|---|---|
 | Home | Personal dashboard | Class overview: who needs help, deadlines, recent work | Platform overview: all students, faculty, trends |
-| Navigation | Learn, Practice, Problems, Submissions, Performance, Goals, Peer review, My classes | My classes, My students, Problems (authoring) | Students, Classes, Problems, Accounts & platform |
+| Navigation | Learn, Practice, Problems, Submissions, Performance, Goals, My classes, Class quizzes | My classes, My students, Problems (authoring) | Students, Classes, Problems, Accounts & platform |
 | Scope | Own work only | Own classes and their students only | Everything |
 
 - One permission table (`server/src/auth/permissions.js`) drives both the

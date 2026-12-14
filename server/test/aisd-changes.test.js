@@ -350,13 +350,6 @@ describe('4. peer review says why it is empty', () => {
     assert.equal(done.body.reviewedAll, 1);
   });
 
-  test('the page turns each of those into a sentence rather than one blank message', () => {
-    const src = read('pages/PeerReview.jsx');
-    assert.match(src, /function emptyReason\(context\)/);
-    assert.match(src, /nobody else has solved/i);
-    assert.match(src, /reviewed every available solution/i);
-    assert.match(src, /<Empty>\{emptyReason\(context\)\}<\/Empty>/);
-  });
 });
 
 describe('5. the practice calendar', () => {

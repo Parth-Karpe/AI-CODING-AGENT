@@ -20,7 +20,6 @@ import Profile from './pages/Profile.jsx';
 import Settings from './pages/Settings.jsx';
 import Admin from './pages/Admin.jsx';
 import Achievements from './pages/Achievements.jsx';
-import PeerReview from './pages/PeerReview.jsx';
 import AdminDashboard from './pages/AdminDashboard.jsx';
 import FacultyDashboard from './pages/FacultyDashboard.jsx';
 import { AdminStudents, AdminUserDetail } from './pages/AdminStudents.jsx';
@@ -50,7 +49,6 @@ const ROLE_CONFIG = {
       { to: '/submissions', label: 'Submissions', icon: '↻' },
       { to: '/performance', label: 'Performance', icon: '◫' },
       { to: '/goals', label: 'Goals', icon: '★' },
-      { to: '/peer-review', label: 'Peer review', icon: '⇄' },
       { to: '/classes', label: 'My classes', icon: '◧' },
       { to: '/quizzes', label: 'Class quizzes', icon: '☑' },
       { to: '/profile', label: 'Profile', icon: '◍' },
@@ -72,7 +70,6 @@ const ROLE_CONFIG = {
       ['/submissions/:id', <SubmissionDetail />],
       ['/performance', <Performance />],
       ['/goals', <Achievements />],
-      ['/peer-review', <PeerReview />],
       ['/classes', <Classes />],
       ['/quizzes', <MyQuizzes />],
       ['/quizzes/:classId/:quizId', <TakeQuiz />],
