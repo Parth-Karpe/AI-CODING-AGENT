@@ -7,7 +7,7 @@ import { requireAuth, requireInstructor } from '../auth/index.js';
 import { isMember } from '../analytics/cohort.js';
 import { validate } from './validate.js';
 import { aiSettings, aiConfigured, AiError, AI_NOT_CONFIGURED } from '../ai/llm.js';
-import { generateQuestions, QUIZ_QUESTION_COUNT, QUESTION_MARKS } from '../ai/descriptive.js';
+import { generateQuestions, QUIZ_QUESTION_COUNT, QUESTION_MARKS, DIFFICULTIES } from '../ai/descriptive.js';
 import { drain, inBackground, refreshAttempt, BACKGROUND_BUDGET_MS, POLL_BUDGET_MS } from '../ai/answerQueue.js';
 
 /**
@@ -61,7 +61,7 @@ const questionSchema = z.object({
 });
 
 /** Answers more than this many marks apart go to faculty (out of QUESTION_MARKS per question). */
-const DEFAULT_REVIEW_THRESHOLD = 1;
+const DEFAULT_REVIEW_THRESHOLD = 1.5;
 
 const isoDateTime = z
   .string()
@@ -305,6 +305,28 @@ function shuffledFor(quiz, userId, questions) {
   return out;
 }
 
+/**
+ * How the class did, for a student comparing their own result. Only once at
+ * least MIN_FOR_CLASS_STATS students have a final mark, so one student's score
+ * cannot be worked out from the average.
+ */
+const MIN_FOR_CLASS_STATS = 3;
+async function classStatsFor(quiz) {
+  const r = await db.get(
+    `SELECT COUNT(*) AS n, AVG(score / NULLIF(max_score, 0)) AS avg_ratio, MAX(score / NULLIF(max_score, 0)) AS best_ratio
+       FROM class_quiz_attempts WHERE quiz_id = ? AND score IS NOT NULL`,
+    quiz.id,
+  );
+  const n = Number(r?.n ?? 0);
+  if (n < MIN_FOR_CLASS_STATS) return { marked: n, minimum: MIN_FOR_CLASS_STATS };
+  return {
+    marked: n,
+    minimum: MIN_FOR_CLASS_STATS,
+    averagePercent: Math.round(Number(r.avg_ratio) * 1000) / 10,
+    bestPercent: Math.round(Number(r.best_ratio) * 1000) / 10,
+  };
+}
+
 /** The quiz as a student sees it, questions in that student's own order. */
 async function studentView(quiz, questions, attempt, userId) {
   const status = effectiveStatus(quiz);
@@ -337,6 +359,7 @@ async function studentView(quiz, questions, attempt, userId) {
       : null,
     proctoring: { maxViolations: MAX_VIOLATIONS },
     modelAnswersRevealed: revealModel,
+    classStats: submitted ? await classStatsFor(quiz) : null,
     questions: showQuestions
       ? shuffledFor(quiz, userId, questions).map((q, i) => {
           const a = answers.find((x) => x.question_id === q.id);
@@ -394,7 +417,7 @@ classQuizzesRouter.post(
   generateLimiter,
   validate(z.object({
     topic: z.enum(TOPIC_SLUGS),
-    difficulty: z.enum(['easy', 'medium', 'hard']).optional().default('medium'),
+    difficulty: z.enum(DIFFICULTIES).optional().default('mixed'),
     notes: z.string().max(500).optional().default(''),
     count: z.number().int().min(1).max(QUIZ_QUESTION_COUNT).optional().default(QUIZ_QUESTION_COUNT),
     avoid: z.array(z.string().max(2000)).max(20).optional().default([]),

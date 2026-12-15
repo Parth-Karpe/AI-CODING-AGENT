@@ -7,7 +7,7 @@ import { chat, extractJson, aiSettings, AiError } from './llm.js';
 
 /** Every class quiz: this many questions, each worth this many marks. */
 export const QUIZ_QUESTION_COUNT = 5;
-export const QUESTION_MARKS = 2;
+export const QUESTION_MARKS = 3;
 
 const clean = (s, max) => String(s ?? '').replace(/\s+\n/g, '\n').trim().slice(0, max);
 
@@ -21,17 +21,19 @@ function normaliseQuestion(q) {
   return { prompt: question, modelAnswer, keyPoints, marks: QUESTION_MARKS };
 }
 
+/** Class quizzes stay at easy to medium level. */
+export const DIFFICULTIES = ['mixed', 'easy', 'medium'];
 const DIFFICULTY_HINT = {
-  easy: 'basic definitions and simple reasoning, suitable for revision',
-  medium: 'a mix of explanation, comparison and short worked examples',
-  hard: 'deeper reasoning: trade-offs, proofs of correctness or complexity, tricky cases',
+  easy: 'easy: basic definitions, properties and simple reasoning, suitable for revision',
+  medium: 'medium: explanation, comparison and a short worked example, but no proofs or tricky edge cases',
+  mixed: 'easy to medium: about half easy (definitions, properties) and half medium (explain, compare, a short example); nothing hard',
 };
 
 /**
  * Ask the generator model for `count` descriptive questions on a topic.
  * `avoid` is a list of question texts the new ones must not repeat.
  */
-export async function generateQuestions({ topicName, count = QUIZ_QUESTION_COUNT, difficulty = 'medium', notes = '', avoid = [] }) {
+export async function generateQuestions({ topicName, count = QUIZ_QUESTION_COUNT, difficulty = 'mixed', notes = '', avoid = [] }) {
   const { models } = aiSettings();
   const system = 'You are an experienced university lecturer who writes clear written-answer exam questions on data structures and algorithms. You reply with JSON only.';
   const user = [
@@ -39,11 +41,11 @@ export async function generateQuestions({ topicName, count = QUIZ_QUESTION_COUNT
     `TOPIC: ${topicName}`,
     `COUNT: ${count}`,
     `Write ${count} short descriptive questions on the topic above for undergraduate computer science students. Each question is worth ${QUESTION_MARKS} marks.`,
-    `Level: ${difficulty} (${DIFFICULTY_HINT[difficulty] ?? DIFFICULTY_HINT.medium}).`,
-    'Each question must be answerable in 2-4 sentences of plain text (no code), as fits a 2-mark question: one clear idea to explain, define, compare or justify. Cover different sub-topics; do not repeat yourself.',
+    `Level: ${DIFFICULTY_HINT[difficulty] ?? DIFFICULTY_HINT.mixed}. Do not write hard questions.`,
+    'Each question must be answerable in 3-5 sentences of plain text (no code), as fits a 3-mark question: one clear idea to explain, define, compare or justify, with enough in it for three distinct points. Cover different sub-topics; do not repeat yourself.',
     notes ? `Faculty notes to follow: ${clean(notes, 500)}` : '',
     avoid.length ? `Do NOT repeat or paraphrase these existing questions:\n- ${avoid.map((a) => clean(a, 300)).join('\n- ')}` : '',
-    'For each question give a short model answer (what a full-marks answer contains, 2-4 sentences) and 2-3 key points a marker should look for; together they are worth the 2 marks.',
+    'For each question give a short model answer (what a full-marks answer contains, 3-5 sentences) and exactly 3 key points a marker should look for, each worth about 1 mark.',
     'Reply with exactly this JSON shape and nothing else:',
     '{"questions":[{"question":"...","modelAnswer":"...","keyPoints":["...","..."]}]}',
   ].filter(Boolean).join('\n');

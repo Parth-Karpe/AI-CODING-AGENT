@@ -203,9 +203,9 @@ export function ClassQuizzesCard({ classId }) {
  * Faculty: generate and edit a quiz
  * ==================================================================== */
 
-/** Every quiz: 5 questions of 2 marks each (the server enforces the same). */
+/** Every quiz: 5 questions of 3 marks each (the server enforces the same). */
 const QUESTION_COUNT = 5;
-const QUESTION_MARKS = 2;
+const QUESTION_MARKS = 3;
 
 export function QuizEditor() {
   const { id, quizId } = useParams();
@@ -215,8 +215,8 @@ export function QuizEditor() {
 
   const [meta, setMeta] = useState(null);
   const [form, setForm] = useState({
-    topic: params.get('topic') ?? '', title: '', description: '', difficulty: 'medium', notes: '',
-    dueAt: '', timeLimitMinutes: '', reviewThreshold: 1, generatorModel: null, questions: [],
+    topic: params.get('topic') ?? '', title: '', description: '', difficulty: 'mixed', notes: '',
+    dueAt: '', timeLimitMinutes: '', reviewThreshold: 1.5, generatorModel: null, questions: [],
   });
   const [locked, setLocked] = useState(false);
   const [error, setError] = useState(null);
@@ -334,7 +334,7 @@ export function QuizEditor() {
         <p>
           The question model is <span className="mono">{shortModel(meta.ai.models.generator)}</span>; answers are marked by{' '}
           <span className="mono">{shortModel(meta.ai.models.graderA)}</span> and <span className="mono">{shortModel(meta.ai.models.graderB)}</span>.
-          A quiz has 5 questions of 2 marks each; every student gets the same questions in their own shuffled order. Check every question and model answer before opening the quiz: the graders mark against the model answer and key points.
+          A quiz has 5 questions of 3 marks each, at easy to medium level; every student gets the same questions in their own shuffled order. Check every question and model answer before opening the quiz: the graders mark against the model answer and key points.
         </p>
       </div>
 
@@ -352,7 +352,7 @@ export function QuizEditor() {
           <div className="field">
             <label htmlFor="qz-diff">Level</label>
             <select id="qz-diff" value={form.difficulty} onChange={(e) => set({ difficulty: e.target.value })}>
-              <option value="easy">Easy</option><option value="medium">Medium</option><option value="hard">Hard</option>
+              <option value="mixed">Easy and medium mix</option><option value="easy">Easy</option><option value="medium">Medium</option>
             </select>
           </div>
         </div>
@@ -819,6 +819,96 @@ export function MyQuizzes() {
   );
 }
 
+const words = (t) => String(t ?? '').trim().split(/\s+/).filter(Boolean).length;
+function fmtDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const m = Math.floor(ms / 60000);
+  const s = Math.round((ms % 60000) / 1000);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : m ? `${m} min ${s} s` : `${s} s`;
+}
+
+/**
+ * The student's evaluation once they have submitted: totals, how long they
+ * took, how they compare with the class, and a matrix of both models' marks
+ * for every question.
+ */
+function QuizEvaluation({ data }) {
+  const { attempt, quiz } = data;
+  const rows = (data.questions ?? []).filter((q) => q.result);
+  if (!attempt?.submittedAt || rows.length === 0) return null;
+  const max = attempt.maxScore ?? quiz.maxScore;
+  const marked = rows.filter((q) => q.result.finalScore != null).length;
+  const withFaculty = rows.filter((q) => ['needs_review', 'error'].includes(q.result.status)).length;
+  const provisional = rows.reduce((t, q) => t + (q.result.finalScore ?? q.result.average ?? 0), 0);
+  const score = attempt.score ?? null;
+  const percent = score != null && max ? Math.round((score / max) * 1000) / 10 : null;
+  const cs = data.classStats;
+  const sum = (pick) => { const v = rows.map((q) => pick(q.result)); return v.some((x) => x == null) ? null : v.reduce((t, x) => t + x, 0); };
+
+  return (
+    <div className="card" style={{ marginBottom: 14 }}>
+      <h3>Your evaluation</h3>
+      <div className="grid cols-5" style={{ marginBottom: 14 }}>
+        <Stat label="Score" value={score != null ? `${fmtMarks(score)} / ${max}` : `~${fmtMarks(provisional)} / ${max}`} hint={score != null ? 'final' : 'so far: not final yet'} />
+        <Stat label="Percent" value={percent != null ? `${percent}%` : '—'} hint={percent == null ? 'once every answer is marked' : undefined} />
+        <Stat label="Marked" value={`${marked} / ${rows.length}`} hint={withFaculty ? `${withFaculty} with your faculty` : 'questions with a final mark'} />
+        <Stat label="Time taken" value={fmtDuration(new Date(attempt.submittedAt) - new Date(attempt.startedAt))} hint={attempt.endedReason === 'proctor_violations' ? 'ended by proctoring' : 'start to submit'} />
+        <Stat label="Class average" value={cs?.averagePercent != null ? `${cs.averagePercent}%` : '—'}
+          hint={cs?.averagePercent != null ? `best ${cs.bestPercent}% · ${cs.marked} marked` : `shown once ${cs?.minimum ?? 3} classmates are marked`} />
+      </div>
+
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Q</th><th scope="col">Words</th><th scope="col">Model A</th><th scope="col">Model B</th>
+              <th scope="col">Gap</th><th scope="col">Average</th><th scope="col">Final</th><th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((q) => {
+              const a = q.result;
+              const st = ANSWER_STATUS[a.status] ?? { tone: '', label: a.status };
+              const pct = a.finalScore != null && a.maxMarks ? Math.round((a.finalScore / a.maxMarks) * 100) : null;
+              return (
+                <tr key={q.ordinal}>
+                  <td className="mono">Q{q.number ?? q.ordinal}</td>
+                  <td className="mono">{words(a.answer)}</td>
+                  <td className="mono">{a.graderA ? fmtMarks(a.graderA.score) : '…'}</td>
+                  <td className="mono">{a.graderB ? fmtMarks(a.graderB.score) : '…'}</td>
+                  <td className="mono">{a.difference != null ? fmtMarks(a.difference) : '—'}</td>
+                  <td className="mono">{fmtMarks(a.average)}</td>
+                  <td style={{ minWidth: 110 }}>
+                    <span className="mono" style={{ fontWeight: 700 }}>{a.finalScore != null ? `${fmtMarks(a.finalScore)} / ${a.maxMarks}` : 'pending'}</span>
+                    {pct != null ? <Meter value={pct} /> : null}
+                  </td>
+                  <td><Pill tone={st.tone}>{st.label}</Pill></td>
+                </tr>
+              );
+            })}
+            <tr style={{ fontWeight: 700 }}>
+              <td>Total</td>
+              <td className="mono">{rows.reduce((t, q) => t + words(q.result.answer), 0)}</td>
+              <td className="mono">{fmtMarks(sum((a) => a.graderA?.score ?? null))}</td>
+              <td className="mono">{fmtMarks(sum((a) => a.graderB?.score ?? null))}</td>
+              <td />
+              <td className="mono">{fmtMarks(sum((a) => a.average ?? null))}</td>
+              <td className="mono">{score != null ? `${fmtMarks(score)} / ${max}` : 'pending'}</td>
+              <td />
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div className="card-sub" style={{ margin: '10px 0 0' }}>
+        Each answer is marked by two AI models out of {rows[0]?.result.maxMarks ?? 3}; the final mark is their average, unless they differ by more than {quiz.reviewThreshold} marks, when your faculty sets it.
+        {(attempt.violations ?? 0) > 0 ? ` You left the quiz screen ${attempt.violations} time${attempt.violations === 1 ? '' : 's'}; your faculty can see this.` : ''}
+        {data.modelAnswersRevealed ? '' : ' Model answers and key points appear below once the quiz closes.'}
+        {' '}Each model's feedback is under your answers below.
+      </div>
+    </div>
+  );
+}
+
 const VIOLATION_TEXT = {
   tab_hidden: 'You switched to another tab or app.',
   window_blur: 'You moved to another window.',
@@ -1005,7 +1095,9 @@ export function TakeQuiz() {
           {attempt.gradingStatus === 'grading' ? <div className="card-sub" style={{ margin: '10px 0 0' }}><span className="spin" /> Two AI models are marking your answers. This page updates by itself.</div> : null}
           {attempt.gradingStatus === 'needs_review' ? <div className="card-sub" style={{ margin: '10px 0 0' }}>The models disagreed on some answers, so your faculty will set those marks. Your total appears once they have.</div> : null}
         </div>
-      ) : quiz.status === 'closed' ? (
+      ) : null}
+      {submitted ? <QuizEvaluation data={data} /> : null}
+      {submitted ? null : quiz.status === 'closed' ? (
         <div className="alert warn" style={{ marginBottom: 14 }}>This quiz has closed{attempt ? '' : ' and you did not take it'}.</div>
       ) : !data.questions ? (
         <div className="card">
