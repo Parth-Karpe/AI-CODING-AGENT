@@ -318,17 +318,8 @@ CREATE TABLE IF NOT EXISTS user_badges (
   PRIMARY KEY (user_id, badge)
 );
 
-CREATE TABLE IF NOT EXISTS peer_reviews (
-  id            SERIAL PRIMARY KEY,
-  reviewer_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
-  rating        INTEGER NOT NULL CHECK (rating BETWEEN 1 AND 5),
-  comment       TEXT    NOT NULL DEFAULT '',
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (reviewer_id, submission_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_peer_reviews_submission ON peer_reviews(submission_id);
+-- Peer review was removed; its table (never used) goes with it.
+DROP TABLE IF EXISTS peer_reviews;
 
 CREATE TABLE IF NOT EXISTS platform_settings (
   id                      INTEGER PRIMARY KEY CHECK (id = 1),

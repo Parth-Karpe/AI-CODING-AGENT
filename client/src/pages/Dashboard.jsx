@@ -56,16 +56,11 @@ export default function Dashboard() {
         <Stat label="Current streak" value={summary.currentStreak} hint={summary.currentStreak === 1 ? 'day' : 'days'} />
       </div>
 
-      <div className="grid cols-5" style={{ marginBottom: 14 }}>
+      <div className="grid cols-4" style={{ marginBottom: 14 }}>
         <Stat label="Submissions" value={summary.submissions} />
         <Stat label="Accuracy" value={`${fmtScore(summary.accuracy)}%`} hint="individual test cases passed" />
         <Stat label="Success rate" value={`${fmtScore(summary.successRate)}%`} hint="submissions fully accepted" />
         <Stat label="Avg execution" value={fmtMs(summary.averageExecutionMs)} hint="slowest test per submission" />
-        <Stat
-          label="Avg memory"
-          value={summary.averageMemoryKb ? `${(summary.averageMemoryKb / 1024).toFixed(1)} MB` : '—'}
-          hint="sampled peak"
-        />
       </div>
 
       {assignments?.length ? (

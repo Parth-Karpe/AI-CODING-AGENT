@@ -2,7 +2,7 @@
  * Role-based access control: one table says what each role may do, and the
  * server and client both read it (the client receives the caller's list in
  * every user payload). Roles are not a ladder -- a student's tools (practice,
- * goals, peer review) are deliberately NOT part of the faculty or admin
+ * goals) are deliberately NOT part of the faculty or admin
  * experience, which exist to oversee learners, not to compete with them.
  */
 export const PERMISSIONS = Object.freeze({
@@ -12,7 +12,6 @@ export const PERMISSIONS = Object.freeze({
     'view_own_progress', // own dashboard, submissions, performance
     'join_class',        // enrol in a class with a code
     'goals',             // streaks, badges, study plan, leaderboard opt-in
-    'peer_review',       // anonymous peer review
   ],
   instructor: [
     'manage_own_classes',    // create classes, attach problems, roster, gradebook
@@ -42,7 +41,7 @@ export function requirePermission(...needed) {
   return (req, res, next) => {
     if (needed.some((p) => can(req.user?.role, p))) return next();
     const audience = {
-      goals: 'students', peer_review: 'students', practice: 'students', learn: 'students',
+      goals: 'students', practice: 'students', learn: 'students',
       manage_own_classes: 'faculty', view_class_progress: 'faculty',
     }[needed[0]] ?? 'accounts with the right role';
     return res.status(403).json({ error: `This area is for ${audience}.` });

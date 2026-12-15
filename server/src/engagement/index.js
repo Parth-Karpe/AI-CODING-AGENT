@@ -83,9 +83,6 @@ async function firstTrySolves(userId) {
   ).n;
 }
 
-const peerReviewsGiven = async (userId) =>
-  (await db.get('SELECT COUNT(*) AS n FROM peer_reviews WHERE reviewer_id = ?', userId)).n;
-
 export const BADGES = [
   { id: 'first_solve', name: 'First Solve', description: 'Solve your first problem.', test: (m) => m.solved >= 1 },
   { id: 'ten_solves', name: 'Ten Down', description: 'Solve 10 different problems.', test: (m) => m.solved >= 10 },
@@ -96,17 +93,15 @@ export const BADGES = [
   { id: 'hard_solver', name: 'Hard Mode', description: 'Solve a hard problem.', test: (m) => m.byDifficulty.hard >= 1 },
   { id: 'explorer', name: 'Explorer', description: 'Solve problems in 5 different topics.', test: (m) => m.topics >= 5 },
   { id: 'first_try', name: 'Clean Run', description: 'Solve a problem on your first attempt.', test: (m) => m.firstTry >= 1 },
-  { id: 'reviewer', name: 'Helpful Reviewer', description: 'Give 3 peer reviews.', test: (m) => m.reviews >= 3 },
 ];
 
 async function metrics(userId) {
-  const [s, streak, firstTry, reviews] = await Promise.all([
+  const [s, streak, firstTry] = await Promise.all([
     solvedStats(userId),
     streakFor(userId),
     firstTrySolves(userId),
-    peerReviewsGiven(userId),
   ]);
-  return { ...s, longest: streak.longest, firstTry, reviews };
+  return { ...s, longest: streak.longest, firstTry };
 }
 
 /** Award any newly-earned badges; returns just the new ones. */

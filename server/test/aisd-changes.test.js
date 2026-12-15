@@ -5,7 +5,7 @@
  *     proctoring is for timed assignments, and nothing else;
  *  2. the QR code must actually scan on a phone;
  *  3. the exam clock must never render blank;
- *  4. peer review must explain why it has nothing to show;
+ *  4. (peer review, since removed);
  *  5. a practice calendar on the performance page.
  *
  * Plus the rule that was asked for earlier and had not been built: two
@@ -307,49 +307,6 @@ describe('3 + proctoring: two warnings, then the test ends on the work so far', 
     assert.equal(other.violations, 0);
     assert.equal((await call(`/api/questions/${q.id}/exam-snapshot`, { method: 'POST', token: b.token, body: { language: 'python', code: PY_SUM } })).body.saved, true);
   });
-});
-
-describe('4. peer review says why it is empty', () => {
-  test('solved nothing, solved something nobody else has, and reviewed everything', async () => {
-    const fresh = await register('ch-peer-new');
-    const none = await call('/api/peer-review/available', { token: fresh.token });
-    assert.equal(none.body.solvedCount, 0);
-    assert.deepEqual(none.body.problems, []);
-
-    // Solve a question nobody else in this run has touched.
-    const mine = await newTimedProblem('Peer Solo');
-    const solo = await register('ch-peer-solo');
-    await call('/api/classes/join', { method: 'POST', token: solo.token, body: { code: cls.joinCode } });
-    await call(`/api/questions/${mine.id}/start-timer`, { method: 'POST', token: solo.token });
-    const sub = await call('/api/code/submit', { method: 'POST', token: solo.token, body: { questionId: mine.id, language: 'python', code: PY_SUM } });
-    assert.equal(sub.body.verdict, 'Accepted', JSON.stringify(sub.body).slice(0, 200));
-
-    const waiting = await call('/api/peer-review/available', { token: solo.token });
-    assert.equal(waiting.body.solvedCount, 1);
-    assert.deepEqual(waiting.body.problems, [], 'nothing to review yet');
-    assert.ok(waiting.body.waiting.includes(mine.title), 'and the page can say which problem is waiting');
-    assert.equal(waiting.body.reviewedAll, 0);
-
-    // A second student solves the same problem: now there is something.
-    const mate = await register('ch-peer-mate');
-    await call('/api/classes/join', { method: 'POST', token: mate.token, body: { code: cls.joinCode } });
-    await call(`/api/questions/${mine.id}/start-timer`, { method: 'POST', token: mate.token });
-    await call('/api/code/submit', { method: 'POST', token: mate.token, body: { questionId: mine.id, language: 'python', code: PY_SUM } });
-
-    const ready = await call('/api/peer-review/available', { token: solo.token });
-    assert.equal(ready.body.problems.length, 1);
-    assert.equal(ready.body.problems[0].reviewable, 1);
-    assert.deepEqual(ready.body.waiting, []);
-
-    // Once reviewed, the reason changes from "nobody else" to "all reviewed".
-    const next = await call(`/api/peer-review/next?questionId=${mine.id}`, { token: solo.token });
-    await call(`/api/peer-review/${next.body.submission.id}`, { method: 'POST', token: solo.token, body: { rating: 4, comment: 'Clear.' } });
-    const done = await call('/api/peer-review/available', { token: solo.token });
-    assert.deepEqual(done.body.problems, []);
-    assert.deepEqual(done.body.waiting, []);
-    assert.equal(done.body.reviewedAll, 1);
-  });
-
 });
 
 describe('5. the practice calendar', () => {

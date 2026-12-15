@@ -101,8 +101,6 @@ describe('endpoint x role matrix', () => {
     ['GET', '/api/engagement/study-plan', [S]],
     ['GET', '/api/engagement/my-classes', [S]],
     ['PATCH', '/api/engagement/settings', [S], { leaderboardOptIn: false }],
-    ['GET', '/api/peer-review/available', [S]],
-    ['GET', '/api/peer-review/received', [S]],
     // faculty experience
     ['GET', '/api/faculty/dashboard', [F, A]],
     ['GET', '/api/faculty/students', [F, A]],

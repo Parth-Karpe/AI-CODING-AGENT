@@ -1,5 +1,5 @@
 /**
- * Tests for: streaks / badges / leaderboard / study plan, peer review,
+ * Tests for: streaks / badges / leaderboard / study plan,
  * two-factor sign-in, admin bulk import/export + audit export, platform
  * health, backups and restore, the server-synced timer, and the plagiarism
  * side-by-side compare endpoint.
@@ -230,50 +230,6 @@ describe('streaks, badges, leaderboard, study plan', () => {
     assert.ok(weak, 'weak topic appears in the plan');
     assert.equal(weak.done, 1);
     assert.equal(plan.goals.find((g) => g.id === 'consistency').done, 1);
-  });
-});
-
-describe('peer review', () => {
-  test('anonymised, gated on having solved it, one review per solution', async () => {
-    const q = await fixture();
-    const author = await register('pr-author');
-    const reviewer = await register('pr-reviewer');
-    const newcomer = await register('pr-newcomer');
-    const authorSub = await addSub(author.id, q, { code: 'print("AUTHOR-CODE")' });
-    await addSub(reviewer.id, q, { code: 'print("reviewer own")' });
-
-    // must have solved it first
-    assert.equal((await call(`/api/peer-review/next?questionId=${q.public_id}`, { token: newcomer.token })).status, 403);
-    assert.equal((await call(`/api/peer-review/${authorSub}`, { method: 'POST', token: newcomer.token, body: { rating: 4 } })).status, 403);
-
-    const next = await call(`/api/peer-review/next?questionId=${q.public_id}`, { token: reviewer.token });
-    assert.equal(next.status, 200, JSON.stringify(next.body));
-    // The shared database may hold other solvers, and peer review offers any
-    // accepted solution in whatever language its author used -- so only the
-    // shape is asserted. Pinning this to 'python' failed whenever a classmate's
-    // Java solution was the one offered, which is correct behaviour.
-    assert.equal(typeof next.body.submission.code, 'string');
-    assert.ok(next.body.submission.code.length > 0);
-    assert.match(next.body.submission.language, /^[a-z+#]+$/);
-    assert.doesNotMatch(JSON.stringify(next.body), /pr-author|userId|email/);
-
-    // own solution cannot be reviewed
-    const own = await db.get('SELECT public_id FROM submissions WHERE user_id = ? AND question_id = ?', reviewer.id, q.id);
-    assert.equal((await call(`/api/peer-review/${own.public_id}`, { method: 'POST', token: reviewer.token, body: { rating: 5 } })).status, 403);
-
-    assert.equal((await call(`/api/peer-review/${authorSub}`, { method: 'POST', token: reviewer.token, body: { rating: 9 } })).status, 400);
-    const ok = await call(`/api/peer-review/${authorSub}`, { method: 'POST', token: reviewer.token, body: { rating: 4, comment: 'Clear and short.' } });
-    assert.equal(ok.status, 201, JSON.stringify(ok.body));
-    assert.equal((await call(`/api/peer-review/${authorSub}`, { method: 'POST', token: reviewer.token, body: { rating: 5 } })).status, 409);
-
-    // reviewed solutions are not offered again
-    const again = await call(`/api/peer-review/next?questionId=${q.public_id}`, { token: reviewer.token });
-    assert.ok(!again.body.submission || again.body.submission.id !== authorSub);
-
-    const received = await call('/api/peer-review/received', { token: author.token });
-    assert.equal(received.body.reviews[0].rating, 4);
-    assert.equal(received.body.reviews[0].comment, 'Clear and short.');
-    assert.doesNotMatch(JSON.stringify(received.body), /pr-reviewer|reviewer_id|email/);
   });
 });
 

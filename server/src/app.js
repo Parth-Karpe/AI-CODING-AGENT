@@ -13,7 +13,6 @@ import { classesRouter } from './routes/classes.js';
 import { classQuizzesRouter } from './routes/classQuizzes.js';
 import { adminRouter } from './routes/admin.js';
 import { engagementRouter } from './routes/engagement.js';
-import { peerRouter } from './routes/peer.js';
 import { facultyRouter } from './routes/faculty.js';
 import { examRouter } from './routes/exam.js';
 import { bankCount, bankSize, bankTopicCount } from './questions/bankLoader.js';
@@ -65,7 +64,6 @@ export function createApp() {
   app.use('/api', classQuizzesRouter);
   app.use('/api/admin', adminRouter);
   app.use('/api/engagement', engagementRouter);
-  app.use('/api/peer-review', peerRouter);
   app.use('/api/faculty', facultyRouter);
   app.use('/api/exam', examRouter);
   app.use('/api', analyticsRouter);

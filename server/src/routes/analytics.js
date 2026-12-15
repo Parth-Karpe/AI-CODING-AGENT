@@ -30,7 +30,6 @@ export async function summaryFor(userId) {
             AVG(score)                          AS avg_score,
             MAX(score)                          AS best_score,
             AVG(max_time_ms)                    AS avg_time_ms,
-            AVG(max_memory_kb)                  AS avg_memory_kb,
             SUM(CASE WHEN verdict = ? THEN 1 ELSE 0 END) AS accepted_submissions
      FROM submissions WHERE user_id = ? AND is_repeat = 0`,
     VERDICT.ACCEPTED,
@@ -63,7 +62,6 @@ export async function summaryFor(userId) {
     // Share of individual test cases passed across every submission.
     accuracy: testTotals.total ? round1((testTotals.passed / testTotals.total) * 100) : 0,
     averageExecutionMs: Math.round(totals.avg_time_ms ?? 0),
-    averageMemoryKb: Math.round(totals.avg_memory_kb ?? 0),
     currentStreak: await currentStreak(userId),
   };
 }
