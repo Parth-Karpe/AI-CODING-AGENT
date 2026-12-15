@@ -78,27 +78,6 @@ facultyRouter.get('/dashboard', async (req, res, next) => {
     const students = [...distinct.values()];
     const scored = students.filter((s) => s.submissions > 0);
 
-    const upcoming = (
-      await db.all(
-        `SELECT c.public_id AS class_pid, c.name AS class_name, q.public_id AS question_pid, q.title, p.due_at, p.timed_minutes,
-                (SELECT COUNT(*) FROM class_members m WHERE m.class_id = c.id) AS members,
-                (SELECT COUNT(DISTINCT s.user_id) FROM submissions s
-                   WHERE s.question_id = p.question_id AND s.verdict = 'Accepted'
-                     AND s.user_id IN (SELECT user_id FROM class_members WHERE class_id = c.id)) AS solved
-         FROM class_problems p JOIN classes c ON c.id = p.class_id JOIN questions q ON q.id = p.question_id
-         WHERE c.instructor_id = ? AND p.due_at IS NOT NULL
-         ORDER BY p.due_at ASC`,
-        me,
-      )
-    )
-      .map((r) => ({ ...r, dueMs: Date.parse(r.due_at) }))
-      .filter((r) => Number.isFinite(r.dueMs) && r.dueMs >= now - 7 * DAY && r.dueMs <= now + 14 * DAY)
-      .slice(0, 8)
-      .map((r) => ({
-        classId: r.class_pid, className: r.class_name, questionId: r.question_pid, title: r.title,
-        dueAt: r.due_at, overdue: r.dueMs < now, timedMinutes: r.timed_minutes, solved: r.solved, members: r.members,
-      }));
-
     const recent = (
       await db.all(
         `SELECT s.public_id, u.id AS user_id, u.display_name AS name, s.question_title, s.verdict, s.score, s.submitted_at
@@ -131,7 +110,6 @@ facultyRouter.get('/dashboard', async (req, res, next) => {
         };
       }),
       attention: attention.sort((a, b) => a.averageScore - b.averageScore).slice(0, 12),
-      upcoming,
       recent,
     });
   } catch (err) {

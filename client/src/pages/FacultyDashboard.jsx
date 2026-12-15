@@ -5,7 +5,7 @@ import { useAuth } from '../auth.jsx';
 import { Pill, Stat, Empty, ErrorBox, Loading, verdictTone, fmtScore, fmtDate } from '../ui.jsx';
 
 /**
- * The faculty home: how MY classes are doing, who needs a nudge, what is due.
+ * The faculty home: how MY classes are doing and who needs a nudge.
  * Nothing here is about the faculty member's own practice -- they don't have any.
  */
 export default function FacultyDashboard() {
@@ -56,7 +56,7 @@ export default function FacultyDashboard() {
         <Stat label="Avg student score" value={t.averageScore ?? '—'} hint={`${t.problemsAuthored} problem${t.problemsAuthored === 1 ? '' : 's'} authored`} />
       </div>
 
-      <div className="grid cols-2" style={{ marginBottom: 14 }}>
+      <div style={{ marginBottom: 14 }}>
         <div className="card">
           <h3>Your classes</h3>
           {d.classes.length === 0 ? (
@@ -81,30 +81,6 @@ export default function FacultyDashboard() {
                 </tbody>
               </table>
             </div>
-          )}
-        </div>
-
-        <div className="card">
-          <h3>Deadlines</h3>
-          <div className="card-sub">Assignments due in the next two weeks, or overdue within the last week.</div>
-          {d.upcoming.length === 0 ? (
-            <Empty>Nothing due soon.</Empty>
-          ) : (
-            <table>
-              <thead><tr><th scope="col">Assignment</th><th scope="col">Due</th><th scope="col">Solved</th></tr></thead>
-              <tbody>
-                {d.upcoming.map((a) => (
-                  <tr key={`${a.classId}-${a.questionId}`}>
-                    <td>
-                      <Link to={`/classes/${a.classId}/assignments/${a.questionId}`}>{a.title}</Link>
-                      <div style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{a.className}{a.timedMinutes ? ` · timed ${a.timedMinutes} min` : ''}</div>
-                    </td>
-                    <td style={{ whiteSpace: 'nowrap' }}>{a.overdue ? <Pill tone="bad">overdue</Pill> : null} {fmtDate(a.dueAt)}</td>
-                    <td className="mono">{a.solved}/{a.members}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
           )}
         </div>
       </div>
