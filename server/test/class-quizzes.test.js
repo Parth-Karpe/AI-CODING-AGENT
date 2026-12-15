@@ -125,9 +125,15 @@ describe('descriptive class quizzes', () => {
 
   test('once open, members see the questions without the model answers; outsiders see nothing', async () => {
     assert.equal((await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { method: 'PATCH', token: faculty.token, body: { status: 'open' } })).status, 200);
-    const r = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s1.token });
+    const before = await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s1.token });
+    assert.equal(before.status, 200);
+    assert.equal(before.body.questions, null, 'proctored: questions appear only once the student starts');
+    assert.equal((await call(`/api/classes/${cls.id}/quizzes/${quizId}/submit`, { method: 'POST', token: s1.token, body: { answers: ['a', 'b', 'c', 'd', 'e'] } })).status, 409);
+    const r = await call(`/api/classes/${cls.id}/quizzes/${quizId}/start`, { method: 'POST', token: s1.token });
     assert.equal(r.status, 200);
     assert.equal(r.body.questions.length, 5);
+    assert.equal(r.body.attempt.violations, 0);
+    assert.equal(r.body.proctoring.maxViolations, 3);
     assert.deepEqual(r.body.questions.map((q) => q.number), [1, 2, 3, 4, 5]);
     assert.ok(!JSON.stringify(r.body).includes('A good answer about'));
     assert.equal(r.body.quiz.maxScore, 10);
@@ -135,7 +141,7 @@ describe('descriptive class quizzes', () => {
   });
 
   test('every student gets the same questions, each in their own fixed order', async () => {
-    const orderOf = async (who) => (await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: who.token })).body.questions.map((q) => q.ordinal);
+    const orderOf = async (who) => (await call(`/api/classes/${cls.id}/quizzes/${quizId}/start`, { method: 'POST', token: who.token })).body.questions.map((q) => q.ordinal);
     const a1 = await orderOf(s1);
     assert.deepEqual(await orderOf(s1), a1, 'the same student always sees the same order');
     assert.deepEqual([...a1].sort(), [1, 2, 3, 4, 5]);
@@ -231,7 +237,7 @@ describe('descriptive class quizzes', () => {
 
   test('raising the threshold clears flags that no longer apply; questions lock once started', async () => {
     // As the app sends them: each answer against its question, in the student's shuffled order.
-    const paper = (await call(`/api/classes/${cls.id}/quizzes/${quizId}`, { token: s2.token })).body.questions;
+    const paper = (await call(`/api/classes/${cls.id}/quizzes/${quizId}/start`, { method: 'POST', token: s2.token })).body.questions;
     const text = { 1: 'DISAGREE again', 2: 'x', 3: 'y', 4: 'z', 5: 'w' };
     const sub = await call(`/api/classes/${cls.id}/quizzes/${quizId}/submit`, {
       method: 'POST', token: s2.token, body: { answers: paper.map((q) => ({ ordinal: q.ordinal, answer: text[q.ordinal] })) },
@@ -253,6 +259,53 @@ describe('descriptive class quizzes', () => {
       method: 'PUT', token: faculty.token, body: { topic: 'trees', title: 'x', questions: generated.questions },
     });
     assert.equal(put.status, 409);
+  });
+
+  test('proctoring: two warnings for leaving the screen, the third hands the quiz in with the saved answers', async () => {
+    const s3 = await register('dq-s3');
+    await call('/api/classes/join', { method: 'POST', token: s3.token, body: { code: cls.joinCode } });
+    const base = `/api/classes/${cls.id}/quizzes/${quizId}`;
+    // Nothing to report against before starting.
+    assert.equal((await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'tab_hidden' } })).status, 409);
+    const paper = (await call(`${base}/start`, { method: 'POST', token: s3.token })).body.questions;
+    const draft = paper.map((q) => ({ ordinal: q.ordinal, answer: q.ordinal === 2 ? 'drafted answer' : '' }));
+    assert.equal((await call(`${base}/draft`, { method: 'POST', token: s3.token, body: { answers: draft } })).body.saved, true);
+    const restored = await call(base, { token: s3.token });
+    assert.equal(restored.body.attempt.draft[2], 'drafted answer');
+
+    const v1 = await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'tab_hidden' } });
+    assert.deepEqual([v1.body.count, v1.body.warningsLeft, v1.body.terminated], [1, 2, false]);
+    // Alt+Tab out of full screen reports twice at once: counted once.
+    const dup = await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'fullscreen_lost' } });
+    assert.deepEqual([dup.body.count, dup.body.counted], [1, false]);
+    assert.equal((await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'copy' } })).status, 400);
+
+    await new Promise((r) => setTimeout(r, 2100));
+    const v2 = await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'window_blur' } });
+    assert.deepEqual([v2.body.count, v2.body.warningsLeft, v2.body.terminated], [2, 1, false]);
+
+    await new Promise((r) => setTimeout(r, 2100));
+    const latest = paper.map((q) => ({ ordinal: q.ordinal, answer: q.ordinal === 2 ? 'drafted answer, finished' : '' }));
+    const v3 = await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'fullscreen_lost', answers: latest } });
+    assert.equal(v3.status, 200, JSON.stringify(v3.body));
+    assert.equal(v3.body.terminated, true);
+    assert.equal(v3.body.view.attempt.endedReason, 'proctor_violations');
+    assert.ok(v3.body.view.attempt.submittedAt);
+
+    const marked = await waitForMarks(base, s3.token);
+    assert.equal(byOrdinal(marked)[2].result.answer, 'drafted answer, finished');
+    assert.equal(byOrdinal(marked)[1].result.finalScore, 0);
+    assert.equal((await call(`${base}/submit`, { method: 'POST', token: s3.token, body: { answers: ['x', 'x', 'x', 'x', 'x'] } })).status, 409);
+    assert.equal((await call(`${base}/violation`, { method: 'POST', token: s3.token, body: { type: 'tab_hidden' } })).status, 409);
+
+    const fac = await call(base, { token: faculty.token });
+    const row = fac.body.results.students.find((x) => x.id === s3.id);
+    assert.equal(row.violations, 3);
+    assert.equal(row.endedReason, 'proctor_violations');
+    assert.deepEqual(row.violationLog.map((v) => v.type), ['tab_hidden', 'window_blur', 'fullscreen_lost']);
+    const csv = await call(`${base}/results.csv`, { token: faculty.token });
+    assert.match(csv.text, /Left the screen,Ended by proctoring/);
+    assert.match(csv.text, /dq-s3.*,3,yes,/);
   });
 
   test('closing the quiz reveals model answers to students who took it', async () => {

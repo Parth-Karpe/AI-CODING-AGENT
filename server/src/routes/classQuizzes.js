@@ -215,7 +215,8 @@ async function insertQuestions(quizId, questions) {
 async function resultsFor(quiz, questions) {
   const rows = await db.all(
     `SELECT u.id, u.display_name, u.email, u.srn, u.roll_no,
-            a.id AS attempt_id, a.started_at, a.submitted_at, a.score, a.max_score, a.grading_status
+            a.id AS attempt_id, a.started_at, a.submitted_at, a.score, a.max_score, a.grading_status,
+            a.violations, a.violation_log_json, a.ended_reason
        FROM class_members m
        JOIN users u ON u.id = m.user_id
        LEFT JOIN class_quiz_attempts a ON a.user_id = u.id AND a.quiz_id = ?
@@ -255,6 +256,9 @@ async function resultsFor(quiz, questions) {
       percent: r.score != null && r.max_score ? Math.round((r.score / r.max_score) * 100) : null,
       needsReview: mine.filter((a) => a.status === 'needs_review' || a.status === 'error').length,
       perQuestion: mine.map((a) => ({ ordinal: a.ordinal, status: a.status, finalScore: a.final_score, average: a.average_score })),
+      violations: r.violations ?? 0,
+      violationLog: (() => { try { return JSON.parse(r.violation_log_json || '[]'); } catch { return []; } })(),
+      endedReason: r.ended_reason ?? null,
     };
   });
 
@@ -306,7 +310,12 @@ async function studentView(quiz, questions, attempt, userId) {
   const status = effectiveStatus(quiz);
   const submitted = Boolean(attempt?.submitted_at);
   const revealModel = submitted && status === 'closed';
-  const showQuestions = submitted || !quiz.time_limit_minutes || Boolean(attempt?.started_at);
+  // Proctored: the questions appear only once the student starts (and goes full screen).
+  const showQuestions = submitted || Boolean(attempt?.started_at);
+  let draft = null;
+  if (attempt && !submitted && attempt.draft_json) {
+    try { draft = JSON.parse(attempt.draft_json); } catch { draft = null; }
+  }
   const answers = submitted
     ? await db.all('SELECT * FROM class_quiz_answers WHERE attempt_id = ? ORDER BY ordinal', attempt.id)
     : [];
@@ -320,8 +329,13 @@ async function studentView(quiz, questions, attempt, userId) {
           gradingStatus: attempt.grading_status,
           score: attempt.score,
           maxScore: attempt.max_score,
+          violations: attempt.violations ?? 0,
+          maxViolations: MAX_VIOLATIONS,
+          endedReason: attempt.ended_reason ?? null,
+          draft, // { ordinal: text } saved on the server while answering
         }
       : null,
+    proctoring: { maxViolations: MAX_VIOLATIONS },
     modelAnswersRevealed: revealModel,
     questions: showQuestions
       ? shuffledFor(quiz, userId, questions).map((q, i) => {
@@ -631,7 +645,7 @@ classQuizzesRouter.get('/classes/:id/quizzes/:quizId/results.csv', requireAuth, 
   try {
     const questions = await questionsOf(req.quiz.id);
     const { students } = await resultsFor(req.quiz, questions);
-    const header = ['Student', 'Email', 'SRN', 'Status', 'Marking', 'Final score', 'Out of', 'Percent', 'Submitted at',
+    const header = ['Student', 'Email', 'SRN', 'Status', 'Marking', 'Final score', 'Out of', 'Percent', 'Submitted at', 'Left the screen', 'Ended by proctoring',
       ...questions.map((q) => `Q${q.ordinal} (/${q.points})`)];
     const lines = [header.map(csvField).join(',')];
     for (const s of students) {
@@ -643,7 +657,7 @@ classQuizzesRouter.get('/classes/:id/quizzes/:quizId/results.csv', requireAuth, 
       });
       lines.push([
         s.name, s.email, s.srn ?? '', s.status.replace('_', ' '), s.gradingStatus ?? '',
-        s.score ?? '', s.maxScore, s.percent ?? '', s.submittedAt ?? '', ...perQ,
+        s.score ?? '', s.maxScore, s.percent ?? '', s.submittedAt ?? '', s.violations, s.endedReason === 'proctor_violations' ? 'yes' : '', ...perQ,
       ].map(csvField).join(','));
     }
     const base = `${req.class.name}-${req.quiz.title}`.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'quiz';
@@ -768,6 +782,66 @@ classQuizzesRouter.post('/class-quizzes/answers/:answerId/regrade', requireAuth,
  * Students: take a quiz
  * ------------------------------------------------------------------ */
 
+/** Leaving the quiz screen this many times hands the quiz in. */
+const MAX_VIOLATIONS = 3;
+/** Two reports this close together are one event (leaving full screen with Alt+Tab fires both). */
+const VIOLATION_DEDUPE_MS = 2000;
+const VIOLATION_TYPES = ['tab_hidden', 'window_blur', 'fullscreen_lost'];
+
+const answersSchema = z.union([
+  z.array(z.object({ ordinal: z.number().int().min(1), answer: z.string().max(6000) })).max(10),
+  z.array(z.string().max(6000)).max(10),
+]);
+
+/** Answers sent as [{ ordinal, answer }] (any order) or plain strings in question-number order -> Map(ordinal -> text). */
+function answersByOrdinal(questions, answers) {
+  const byOrdinal = new Map();
+  for (const [i, a] of (answers ?? []).entries()) {
+    if (typeof a === 'string') byOrdinal.set(questions[i]?.ordinal, a);
+    else byOrdinal.set(a.ordinal, a.answer);
+  }
+  return byOrdinal;
+}
+
+/**
+ * Hand an attempt in: one answer row per question (blank answers are worth 0
+ * at once), then marking starts. Call inside a transaction holding the
+ * attempt row lock.
+ */
+async function handIn(attempt, questions, answerTexts, endedReason = null) {
+  for (const [i, q] of questions.entries()) {
+    const text = String(answerTexts[i] ?? '').trim();
+    await db.run(
+      `INSERT INTO class_quiz_answers (attempt_id, question_id, ordinal, answer, max_marks, status,
+                                       grader_a_score, grader_b_score, average_score, final_score, graded_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      attempt.id, q.id, q.ordinal, text, q.points,
+      text ? 'queued' : 'graded',
+      text ? null : 0, text ? null : 0, text ? null : 0, text ? null : 0, text ? null : new Date().toISOString(),
+    );
+  }
+  await db.run(
+    "UPDATE class_quiz_attempts SET submitted_at = NOW(), answers_json = ?, grading_status = 'grading', ended_reason = ?, draft_json = NULL WHERE id = ?",
+    JSON.stringify(answerTexts), endedReason, attempt.id,
+  );
+}
+
+async function afterHandIn(req, attemptId, questions, event) {
+  await refreshAttempt(attemptId);
+  inBackground(drain(BACKGROUND_BUDGET_MS));
+  await logActivity(req.user.id, event, { class: req.class.public_id, quiz: req.quiz.public_id });
+  const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE id = ?', attemptId);
+  return studentView(req.quiz, questions, attempt, req.user.id);
+}
+
+/** The caller's started, not yet handed-in attempt, locked; or an error. */
+async function liveAttemptLocked(req) {
+  const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ? FOR UPDATE', req.quiz.id, req.user.id);
+  if (!attempt) return { error: 409, message: 'Start the quiz first.' };
+  if (attempt.submitted_at) return { error: 409, message: 'You have already submitted this quiz.' };
+  return { attempt };
+}
+
 classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withClass, withQuiz, memberOnly, async (req, res, next) => {
   try {
     if (effectiveStatus(req.quiz) !== 'open') return res.status(409).json({ error: 'This quiz is closed.' });
@@ -782,25 +856,110 @@ classQuizzesRouter.post('/classes/:id/quizzes/:quizId/start', requireAuth, withC
   }
 });
 
+const studentWriteLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user?.id ?? req.ip),
+  message: { error: 'Too many requests. Please slow down.' },
+});
+
+/** Save the answers written so far, so a quiz handed in by proctoring is marked on them. */
+classQuizzesRouter.post(
+  '/classes/:id/quizzes/:quizId/draft',
+  requireAuth, withClass, withQuiz, memberOnly, studentWriteLimiter,
+  validate(z.object({ answers: answersSchema })),
+  async (req, res, next) => {
+    try {
+      const questions = await questionsOf(req.quiz.id);
+      const byOrdinal = answersByOrdinal(questions, req.body.answers);
+      const draft = Object.fromEntries(questions.map((q) => [q.ordinal, byOrdinal.get(q.ordinal) ?? '']));
+      const r = await db.run(
+        'UPDATE class_quiz_attempts SET draft_json = ? WHERE quiz_id = ? AND user_id = ? AND submitted_at IS NULL',
+        JSON.stringify(draft), req.quiz.id, req.user.id,
+      );
+      return res.json({ saved: (r.changes ?? r.rowCount ?? 0) > 0 });
+    } catch (err) {
+      return next(err);
+    }
+  },
+);
+
+/**
+ * The browser reports that the student left the quiz screen: another tab,
+ * another window, or out of full screen. This is detection, not prevention: no
+ * web page can stop a tab switch, only notice it. The first two are warnings;
+ * the third hands the quiz in with the answers sent with the report (or the
+ * last saved draft).
+ */
+classQuizzesRouter.post(
+  '/classes/:id/quizzes/:quizId/violation',
+  requireAuth, withClass, withQuiz, memberOnly, studentWriteLimiter,
+  validate(z.object({ type: z.enum(VIOLATION_TYPES), answers: answersSchema.optional() })),
+  async (req, res, next) => {
+    try {
+      const questions = await questionsOf(req.quiz.id);
+      const result = await transaction(async () => {
+        const found = await liveAttemptLocked(req);
+        if (found.error) return found;
+        const { attempt } = found;
+
+        let draft = {};
+        try { draft = JSON.parse(attempt.draft_json || '{}') || {}; } catch { draft = {}; }
+        if (req.body.answers) {
+          const byOrdinal = answersByOrdinal(questions, req.body.answers);
+          draft = Object.fromEntries(questions.map((q) => [q.ordinal, byOrdinal.get(q.ordinal) ?? draft[q.ordinal] ?? '']));
+        }
+
+        const last = attempt.last_violation_at ? new Date(attempt.last_violation_at).getTime() : 0;
+        if (Date.now() - last < VIOLATION_DEDUPE_MS) {
+          await db.run('UPDATE class_quiz_attempts SET draft_json = ? WHERE id = ?', JSON.stringify(draft), attempt.id);
+          return { attemptId: attempt.id, count: attempt.violations, counted: false };
+        }
+        const count = (attempt.violations ?? 0) + 1;
+        let log = [];
+        try { log = JSON.parse(attempt.violation_log_json || '[]'); } catch { log = []; }
+        log.push({ type: req.body.type, at: new Date().toISOString() });
+        await db.run(
+          'UPDATE class_quiz_attempts SET violations = ?, violation_log_json = ?, last_violation_at = NOW(), draft_json = ? WHERE id = ?',
+          count, JSON.stringify(log.slice(-50)), JSON.stringify(draft), attempt.id,
+        );
+        if (count >= MAX_VIOLATIONS) {
+          await handIn(attempt, questions, questions.map((q) => draft[q.ordinal] ?? ''), 'proctor_violations');
+          return { attemptId: attempt.id, count, counted: true, terminated: true };
+        }
+        return { attemptId: attempt.id, count, counted: true };
+      });
+      if (result.error) return res.status(result.error).json({ error: result.message });
+
+      const outcome = {
+        count: result.count,
+        max: MAX_VIOLATIONS,
+        warningsLeft: Math.max(0, MAX_VIOLATIONS - result.count),
+        counted: result.counted,
+        terminated: Boolean(result.terminated),
+      };
+      if (result.terminated) {
+        return res.json({ ...outcome, view: await afterHandIn(req, result.attemptId, questions, 'class.quiz_ended_by_proctoring') });
+      }
+      return res.json(outcome);
+    } catch (err) {
+      return next(err);
+    }
+  },
+);
+
 classQuizzesRouter.post(
   '/classes/:id/quizzes/:quizId/submit',
   requireAuth, withClass, withQuiz, memberOnly,
   // Either [{ ordinal, answer }] (any order: students see their own shuffled
   // order), or plain strings in question-number order.
-  validate(z.object({
-    answers: z.union([
-      z.array(z.object({ ordinal: z.number().int().min(1), answer: z.string().max(6000) })).max(10),
-      z.array(z.string().max(6000)).max(10),
-    ]),
-  })),
+  validate(z.object({ answers: answersSchema })),
   async (req, res, next) => {
     try {
       const questions = await questionsOf(req.quiz.id);
-      const byOrdinal = new Map();
-      for (const [i, a] of req.body.answers.entries()) {
-        if (typeof a === 'string') byOrdinal.set(questions[i]?.ordinal, a);
-        else byOrdinal.set(a.ordinal, a.answer);
-      }
+      const byOrdinal = answersByOrdinal(questions, req.body.answers);
       if (req.body.answers.length !== questions.length || questions.some((q) => !byOrdinal.has(q.ordinal))) {
         return res.status(400).json({ error: `Expected one answer for each of the ${questions.length} questions (send an empty string for a question you skip).` });
       }
@@ -808,42 +967,18 @@ classQuizzesRouter.post(
 
       const result = await transaction(async () => {
         const now = Date.now();
-        let attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE quiz_id = ? AND user_id = ? FOR UPDATE', req.quiz.id, req.user.id);
-        if (attempt?.submitted_at) return { error: 409, message: 'You have already submitted this quiz.' };
-        if (!attempt) {
-          if (req.quiz.time_limit_minutes) return { error: 409, message: 'Start the quiz before submitting it.' };
-          if (effectiveStatus(req.quiz, now) !== 'open') return { error: 409, message: 'This quiz is closed.' };
-          attempt = await db.get('INSERT INTO class_quiz_attempts (quiz_id, user_id) VALUES (?, ?) RETURNING *', req.quiz.id, req.user.id);
-        }
+        const found = await liveAttemptLocked(req);
+        if (found.error) return found;
+        const { attempt } = found;
         if (req.quiz.status !== 'open') return { error: 409, message: 'This quiz is closed.' };
         const deadline = attemptDeadline(req.quiz, attempt);
         if (deadline && now > ms(deadline) + GRACE_MS) return { error: 409, message: 'Time is up for this quiz.' };
-
-        for (const [i, q] of questions.entries()) {
-          const text = answerTexts[i].trim();
-          // A blank answer needs no model: it is worth 0, marked at once.
-          await db.run(
-            `INSERT INTO class_quiz_answers (attempt_id, question_id, ordinal, answer, max_marks, status,
-                                             grader_a_score, grader_b_score, average_score, final_score, graded_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            attempt.id, q.id, q.ordinal, text, q.points,
-            text ? 'queued' : 'graded',
-            text ? null : 0, text ? null : 0, text ? null : 0, text ? null : 0, text ? null : new Date().toISOString(),
-          );
-        }
-        await db.run(
-          "UPDATE class_quiz_attempts SET submitted_at = NOW(), answers_json = ?, grading_status = 'grading' WHERE id = ?",
-          JSON.stringify(answerTexts), attempt.id,
-        );
+        await handIn(attempt, questions, answerTexts);
         return { attemptId: attempt.id };
       });
 
       if (result.error) return res.status(result.error).json({ error: result.message });
-      await refreshAttempt(result.attemptId);
-      inBackground(drain(BACKGROUND_BUDGET_MS));
-      await logActivity(req.user.id, 'class.quiz_submitted', { class: req.class.public_id, quiz: req.quiz.public_id });
-      const attempt = await db.get('SELECT * FROM class_quiz_attempts WHERE id = ?', result.attemptId);
-      return res.json(await studentView(req.quiz, questions, attempt, req.user.id));
+      return res.json(await afterHandIn(req, result.attemptId, questions, 'class.quiz_submitted'));
     } catch (err) {
       return next(err);
     }

@@ -152,6 +152,13 @@ precision or an invented population percentile.
   regenerates any question, then opens the quiz to their class. Every
   student answers once (optional due time and per-student time limit); all
   get the same 5 questions, each student in their own shuffled order.
+  **Proctored**: questions appear only after the student starts, in full
+  screen; copy, paste, cut and right-click are blocked; switching tab or app,
+  moving to another window or leaving full screen is recorded (detected, not
+  prevented: browsers cannot block a tab switch). Two warnings, and the third
+  hands the quiz in with the answers written so far (saved to the server as
+  the student types). Faculty see each student's count and timeline, also in
+  the CSV.
   **Two different models mark each answer** in a background queue against
   the model answer and key points; the student sees both marks, their
   feedback and the average. The final mark is the average — unless the two

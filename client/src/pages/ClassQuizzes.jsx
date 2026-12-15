@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api, downloadFile } from '../api.js';
 import { Stat, Pill, Meter, Empty, ErrorBox, Loading } from '../ui.jsx';
+import { useExamLockdown } from '../exam.jsx';
 
 /**
  * Class quizzes: descriptive questions on a DSA topic, written by a model,
@@ -591,7 +592,16 @@ function StudentRow({ st, questions, open, onToggle, classId, quizId, threshold,
           <Link to={`/classes/${classId}/students/${st.id}`}>{st.name}</Link>
           <div style={{ color: 'var(--text-faint)', fontSize: 11.5 }}>{st.srn ? `${st.srn} · ` : ''}{st.email}</div>
         </td>
-        <td><Pill tone={st.status === 'submitted' ? 'ok' : st.status === 'in_progress' ? 'warn' : ''}>{st.status.replace('_', ' ')}</Pill></td>
+        <td>
+          <Pill tone={st.status === 'submitted' ? 'ok' : st.status === 'in_progress' ? 'warn' : ''}>{st.status.replace('_', ' ')}</Pill>
+          {st.violations ? (
+            <div style={{ marginTop: 4 }} title={(st.violationLog ?? []).map((v) => `${fmtDateTime(v.at)}: ${v.type.replace('_', ' ')}`).join('\n')}>
+              <Pill tone={st.endedReason === 'proctor_violations' ? 'bad' : 'warn'}>
+                {st.endedReason === 'proctor_violations' ? 'ended: left screen' : 'left screen'} {st.violations}×
+              </Pill>
+            </div>
+          ) : null}
+        </td>
         <td>{marking ? <Pill tone={marking.tone}>{marking.label}{st.needsReview ? ` (${st.needsReview})` : ''}</Pill> : '—'}</td>
         <td style={{ minWidth: 120 }}>
           {st.score != null ? (
@@ -809,6 +819,19 @@ export function MyQuizzes() {
   );
 }
 
+const VIOLATION_TEXT = {
+  tab_hidden: 'You switched to another tab or app.',
+  window_blur: 'You moved to another window.',
+  fullscreen_lost: 'You left full screen.',
+};
+
+/**
+ * Taking a quiz, proctored: full screen, no copy/paste/right-click, and every
+ * time the student leaves the quiz screen it is reported. Two warnings; the
+ * third hands the quiz in with what they had written. A web page can only
+ * detect a tab switch, never prevent it, so this is a deterrent with a record
+ * faculty can see, not a sandbox.
+ */
 export function TakeQuiz() {
   const { classId, quizId } = useParams();
   const draftKey = `aca.dquiz.${quizId}`;
@@ -817,24 +840,34 @@ export function TakeQuiz() {
   const [answers, setAnswers] = useState([]);
   const [busy, setBusy] = useState(false);
   const [now, setNow] = useState(Date.now());
+  const [confirming, setConfirming] = useState(false);
+  const [notice, setNotice] = useState(null); // { tone, text }
   const submittedRef = useRef(false);
+  const answersRef = useRef(answers);
+  answersRef.current = answers;
+  const dataRef = useRef(data);
+  dataRef.current = data;
 
   const accept = (r) => {
     setData(r);
     if (r.questions && !r.attempt?.submittedAt) {
       let saved = null;
       try { saved = JSON.parse(localStorage.getItem(draftKey) ?? 'null'); } catch { /* ignore */ }
+      const fromServer = r.questions.map((q) => r.attempt?.draft?.[q.ordinal] ?? '');
       setAnswers((prev) => (prev.length === r.questions.length ? prev
-        : Array.isArray(saved) && saved.length === r.questions.length ? saved : r.questions.map(() => '')));
+        : Array.isArray(saved) && saved.length === r.questions.length ? saved : fromServer));
     }
   };
   const load = () => { api(`/classes/${classId}/quizzes/${quizId}`).then(accept).catch((e) => setError(e.message)); };
   useEffect(() => { load(); }, [classId, quizId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const submitted = Boolean(data?.attempt?.submittedAt);
-  const taking = data && data.questions && !submitted && data.quiz.status === 'open';
+  const taking = Boolean(data && data.questions && !submitted && data.quiz.status === 'open');
   const deadline = data?.attempt?.deadline ?? (data && !data.attempt ? data.quiz.dueAt : null) ?? null;
   const secondsLeft = deadline ? Math.round((new Date(deadline).getTime() - now) / 1000) : null;
+
+  /** Answers against each question's own number (students see their own shuffled order). */
+  const payload = () => (dataRef.current?.questions ?? []).map((q, i) => ({ ordinal: q.ordinal, answer: answersRef.current[i] ?? '' }));
 
   // Countdown while answering; poll while the models are marking.
   useEffect(() => {
@@ -843,59 +876,129 @@ export function TakeQuiz() {
     return undefined;
   }, [taking, deadline, submitted, data?.attempt?.gradingStatus]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Keep a copy of the answers on the server, so a quiz handed in by
+  // proctoring (or after a crash) is marked on what was written.
+  useEffect(() => {
+    if (!taking) return undefined;
+    const t = setTimeout(() => {
+      api(`/classes/${classId}/quizzes/${quizId}/draft`, { method: 'POST', body: { answers: payload() } }).catch(() => {});
+    }, 2500);
+    return () => clearTimeout(t);
+  }, [answers, taking]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const finish = (view, message) => {
+    submittedRef.current = true;
+    localStorage.removeItem(draftKey);
+    setConfirming(false);
+    accept(view);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    if (message) setNotice(message);
+  };
+
+  const onViolation = async (type) => {
+    if (submittedRef.current) return;
+    setNotice({ tone: 'warn', text: `${VIOLATION_TEXT[type] ?? 'You left the quiz screen.'} This has been recorded.` });
+    try {
+      const r = await api(`/classes/${classId}/quizzes/${quizId}/violation`, { method: 'POST', body: { type, answers: payload() } });
+      if (r.terminated) {
+        finish(r.view, { tone: 'bad', text: `You left the quiz screen ${r.max} times, so your quiz was handed in with the answers you had written.` });
+        return;
+      }
+      if (!r.counted) return;
+      setData((d) => (d?.attempt ? { ...d, attempt: { ...d.attempt, violations: r.count } } : d));
+      setNotice({
+        tone: 'warn',
+        text: r.warningsLeft === 1
+          ? `${VIOLATION_TEXT[type] ?? 'You left the quiz screen.'} Final warning: leaving the quiz screen once more hands your quiz in.`
+          : `${VIOLATION_TEXT[type] ?? 'You left the quiz screen.'} Warning ${r.count} of ${r.max - 1}.`,
+      });
+    } catch { /* best-effort: never break the page the student is writing on */ }
+  };
+  const { fullscreen, enterFullscreen, blockedHint } = useExamLockdown({ active: taking, onExit: () => {}, onViolation });
+  const fsSupported = typeof document !== 'undefined' && Boolean(document.fullscreenEnabled);
+  const outOfFullscreen = taking && fsSupported && !fullscreen;
+
   const write = (i, text) => setAnswers((prev) => {
     const next = prev.map((a, j) => (j === i ? text : a));
-    localStorage.setItem(draftKey, JSON.stringify(next));
+    try { localStorage.setItem(draftKey, JSON.stringify(next)); } catch { /* ignore */ }
     return next;
   });
 
-  const submit = async (auto = false) => {
+  const submit = async () => {
     if (submittedRef.current) return;
-    const blank = answers.filter((a) => !a.trim()).length;
-    if (!auto && !window.confirm(blank ? `${blank} question${blank === 1 ? ' is' : 's are'} unanswered and will get 0. Submit anyway? You can't change your answers afterwards.` : "Submit your answers? You can't change them afterwards.")) return;
     submittedRef.current = true;
     setBusy(true); setError(null);
     try {
-      // Questions are in this student's own shuffled order: send each answer against its question.
-      const body = { answers: data.questions.map((q, i) => ({ ordinal: q.ordinal, answer: answers[i] ?? '' })) };
-      accept(await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body }));
-      localStorage.removeItem(draftKey);
+      finish(await api(`/classes/${classId}/quizzes/${quizId}/submit`, { method: 'POST', body: { answers: payload() } }));
     } catch (e) {
       submittedRef.current = false;
       setError(e.message);
     } finally { setBusy(false); }
   };
   useEffect(() => {
-    if (taking && secondsLeft != null && secondsLeft <= 0 && !submittedRef.current) submit(true);
+    if (taking && secondsLeft != null && secondsLeft <= 0 && !submittedRef.current) submit();
   }, [taking, secondsLeft]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const start = async () => {
     setBusy(true); setError(null);
-    try { accept(await api(`/classes/${classId}/quizzes/${quizId}/start`, { method: 'POST', body: {} })); } catch (e) { setError(e.message); } finally { setBusy(false); }
+    // Full screen must be requested straight from the click.
+    const fsPromise = enterFullscreen();
+    try {
+      await fsPromise;
+      accept(await api(`/classes/${classId}/quizzes/${quizId}/start`, { method: 'POST', body: {} }));
+    } catch (e) {
+      setError(e.message);
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    } finally { setBusy(false); }
   };
 
   if (error && !data) return <div className="page"><ErrorBox error={error} onRetry={load} /></div>;
   if (!data) return <div className="page"><Loading rows={4} /></div>;
   const { quiz, attempt } = data;
   const marking = attempt?.gradingStatus ? MARKING[attempt.gradingStatus] : null;
+  const maxViolations = data.proctoring?.maxViolations ?? 3;
+  const blank = answers.filter((a) => !String(a ?? '').trim()).length;
 
   return (
     <div className="page" style={{ maxWidth: 900 }}>
+      {taking ? (
+        <div className="card" style={{ position: 'sticky', top: 0, zIndex: 5, marginBottom: 12, padding: '10px 14px' }}>
+          <div className="row between" style={{ gap: 10, flexWrap: 'wrap' }}>
+            <span style={{ fontSize: 12.5 }}>
+              <strong>Proctored quiz.</strong> Stay in full screen; copy, paste and right-click are off; leaving this screen is recorded.
+            </span>
+            <span className="row" style={{ gap: 10 }}>
+              <Pill tone={(attempt?.violations ?? 0) > 0 ? 'warn' : 'ok'}>left screen {attempt?.violations ?? 0} / {maxViolations - 1} warnings</Pill>
+              {secondsLeft != null ? <span className="mono" style={{ fontWeight: 700, color: secondsLeft < 60 ? 'var(--bad)' : undefined }}>{fmtClock(secondsLeft)}</span> : null}
+            </span>
+          </div>
+          {blockedHint ? <div style={{ fontSize: 12, color: 'var(--warn)', marginTop: 6 }}>{blockedHint}</div> : null}
+        </div>
+      ) : null}
+
       <div className="page-head">
-        <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to="/quizzes">← Class quizzes</Link></div>
+        {taking ? null : <div style={{ fontSize: 12.5, marginBottom: 4 }}><Link to="/quizzes">← Class quizzes</Link></div>}
         <h1>{quiz.title}</h1>
         <p><Pill>{quiz.topicName}</Pill> {data.class.name} · {quiz.questionCount} questions · {quiz.maxScore} marks
           {quiz.timeLimitMinutes ? ` · ${quiz.timeLimitMinutes} min limit` : ''}{quiz.dueAt ? ` · due ${fmtDateTime(quiz.dueAt)}` : ''}</p>
         {quiz.description ? <p style={{ whiteSpace: 'pre-wrap' }}>{quiz.description}</p> : null}
       </div>
       <ErrorBox error={error} />
+      {notice ? (
+        <div className={`alert ${notice.tone === 'bad' ? 'error' : 'warn'}`} role="alert" style={{ marginBottom: 14 }}>
+          {notice.text} {taking ? <button className="sm ghost" onClick={() => setNotice(null)}>OK</button> : null}
+        </div>
+      ) : null}
 
       {submitted ? (
         <div className="card" style={{ marginBottom: 14 }}>
           <div className="row between">
             <div>
               <h3 style={{ margin: 0 }}>{attempt.score != null ? `Your score: ${fmtMarks(attempt.score)} / ${attempt.maxScore}` : 'Your answers are in'}</h3>
-              <div className="card-sub" style={{ margin: '4px 0 0' }}>Submitted {fmtDateTime(attempt.submittedAt)}</div>
+              <div className="card-sub" style={{ margin: '4px 0 0' }}>
+                Submitted {fmtDateTime(attempt.submittedAt)}
+                {attempt.endedReason === 'proctor_violations' ? ' · handed in automatically after leaving the quiz screen' : ''}
+              </div>
             </div>
             {marking ? <Pill tone={marking.tone}>{marking.label}</Pill> : null}
           </div>
@@ -906,22 +1009,37 @@ export function TakeQuiz() {
         <div className="alert warn" style={{ marginBottom: 14 }}>This quiz has closed{attempt ? '' : ' and you did not take it'}.</div>
       ) : !data.questions ? (
         <div className="card">
-          <h3>Ready?</h3>
-          <div className="card-sub">You'll have <strong>{quiz.timeLimitMinutes} minutes</strong> from when you press Start. Your answers are handed in automatically when time runs out. You can submit only once.</div>
-          <button className="primary" onClick={start} disabled={busy}>{busy ? <span className="spin" /> : null} Start quiz</button>
+          <h3>Before you start</h3>
+          <ul style={{ lineHeight: 1.7, paddingLeft: 18, margin: '0 0 12px' }}>
+            <li>The quiz opens in <strong>full screen</strong> and stays proctored until you submit.</li>
+            <li><strong>Copy, paste, cut and right-click are disabled.</strong> Write your answers yourself.</li>
+            <li>Switching tab or app, moving to another window or leaving full screen is <strong>recorded and shown to your faculty</strong>.
+              You get {maxViolations - 1} warnings; the {maxViolations === 3 ? 'third' : `${maxViolations}th`} time, your quiz is handed in with what you have written.</li>
+            {quiz.timeLimitMinutes ? <li>You'll have <strong>{quiz.timeLimitMinutes} minutes</strong> from when you press Start; answers are handed in automatically when time runs out.</li> : null}
+            <li>You can submit only once.</li>
+          </ul>
+          <button className="primary" onClick={start} disabled={busy}>{busy ? <span className="spin" /> : null} Start quiz in full screen</button>
         </div>
       ) : null}
 
-      {data.questions ? data.questions.map((q, i) => (
+      {outOfFullscreen ? (
+        <div className="card" style={{ marginBottom: 14, textAlign: 'center', padding: 28 }}>
+          <h3>You're out of full screen</h3>
+          <div className="card-sub">The questions are hidden until you return. Leaving full screen was recorded.</div>
+          <button className="primary" onClick={() => { enterFullscreen(); }}>Return to full screen</button>
+        </div>
+      ) : data.questions ? data.questions.map((q, i) => (
         <div className="quiz-item" key={q.ordinal}>
           <div className="row" style={{ gap: 8, alignItems: 'flex-start', marginBottom: 8 }}>
             <span className="quiz-n">{q.number ?? q.ordinal}</span>
-            <div style={{ flex: 1, fontWeight: 550, whiteSpace: 'pre-wrap' }}>{q.prompt}</div>
+            <div style={{ flex: 1, fontWeight: 550, whiteSpace: 'pre-wrap', userSelect: taking ? 'none' : undefined }}>{q.prompt}</div>
             <span style={{ fontSize: 12, color: 'var(--text-faint)' }}>{q.marks} marks</span>
           </div>
           {taking ? (
             <>
-              <textarea rows={6} maxLength={6000} value={answers[i] ?? ''} onChange={(e) => write(i, e.target.value)} placeholder="Write your answer in plain text." aria-label={`Answer to question ${q.number ?? q.ordinal}`} />
+              <textarea rows={6} maxLength={6000} value={answers[i] ?? ''} onChange={(e) => write(i, e.target.value)}
+                placeholder="Write your answer in plain text." aria-label={`Answer to question ${q.number ?? q.ordinal}`}
+                spellCheck={false} autoComplete="off" />
               <div style={{ textAlign: 'right', fontSize: 11.5, color: 'var(--text-faint)' }}>{(answers[i] ?? '').trim().split(/\s+/).filter(Boolean).length} words</div>
             </>
           ) : q.result ? (
@@ -941,15 +1059,24 @@ export function TakeQuiz() {
         </div>
       )) : null}
 
-      {taking ? (
+      {taking && !outOfFullscreen ? (
         <div className="card" style={{ position: 'sticky', bottom: 0 }}>
-          <div className="row between">
-            <span style={{ fontSize: 13 }}>
-              {answers.filter((a) => a.trim()).length} of {data.questions.length} answered
-              {secondsLeft != null ? <span className="mono" style={{ marginLeft: 12, fontWeight: 700, color: secondsLeft < 60 ? 'var(--bad)' : undefined }}>{fmtClock(secondsLeft)} left</span> : null}
-            </span>
-            <button className="primary" onClick={() => submit(false)} disabled={busy}>{busy ? <span className="spin" /> : null} Submit answers</button>
-          </div>
+          {confirming ? (
+            <div className="row between" style={{ gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 13 }}>
+                {blank ? `${blank} question${blank === 1 ? ' is' : 's are'} unanswered and will get 0. ` : ''}Submit now? You can't change your answers afterwards.
+              </span>
+              <span className="row">
+                <button onClick={() => setConfirming(false)} disabled={busy}>Keep writing</button>
+                <button className="primary" onClick={submit} disabled={busy}>{busy ? <span className="spin" /> : null} Submit</button>
+              </span>
+            </div>
+          ) : (
+            <div className="row between">
+              <span style={{ fontSize: 13 }}>{answers.filter((a) => String(a ?? '').trim()).length} of {data.questions.length} answered</span>
+              <button className="primary" onClick={() => setConfirming(true)} disabled={busy}>Submit answers</button>
+            </div>
+          )}
         </div>
       ) : null}
     </div>

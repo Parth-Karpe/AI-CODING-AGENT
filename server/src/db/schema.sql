@@ -427,6 +427,14 @@ CREATE TABLE IF NOT EXISTS class_quiz_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_class_quiz_attempts_user ON class_quiz_attempts(user_id);
 
+-- Proctoring: times the student left the quiz screen, the answers saved while
+-- they wrote (handed in if proctoring ends the attempt), and why it ended.
+ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS violations INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS violation_log_json TEXT;
+ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS last_violation_at TIMESTAMPTZ;
+ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS draft_json TEXT;
+ALTER TABLE class_quiz_attempts ADD COLUMN IF NOT EXISTS ended_reason TEXT;
+
 -- One row per answer: both model marks, and the final mark.
 -- status: queued | grading | graded | needs_review | reviewed | error
 CREATE TABLE IF NOT EXISTS class_quiz_answers (
