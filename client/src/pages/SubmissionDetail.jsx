@@ -53,10 +53,6 @@ export default function SubmissionDetail() {
   const [cex, setCex] = useState(null);
   const [cexBusy, setCexBusy] = useState(false);
   const [cexError, setCexError] = useState(null);
-  const [mutation, setMutation] = useState(null);
-  const [mutationBusy, setMutationBusy] = useState(false);
-  const [mutationError, setMutationError] = useState(null);
-  const [killerInput, setKillerInput] = useState('');
   const [compare, setCompare] = useState(null);
   const [compareBusy, setCompareBusy] = useState(false);
   const [compareError, setCompareError] = useState(null);
@@ -121,18 +117,6 @@ export default function SubmissionDetail() {
     }
   };
 
-  const startMutationChallenge = async () => {
-    setMutationBusy(true);
-    setMutationError(null);
-    try {
-      setMutation(await api(`/submissions/${id}/mutation-challenge`, { method: 'POST', body: {} }));
-    } catch (e) {
-      setMutationError(e.message);
-    } finally {
-      setMutationBusy(false);
-    }
-  };
-
   const requestCompare = async () => {
     if (!window.confirm('Show the reference solution next to yours?')) return;
     setCompareBusy(true);
@@ -155,24 +139,6 @@ export default function SubmissionDetail() {
       setDiversityError(e.message);
     } finally {
       setDiversityBusy(false);
-    }
-  };
-
-  const attemptMutationKill = async () => {
-    if (!killerInput.trim()) return;
-    setMutationBusy(true);
-    setMutationError(null);
-    try {
-      const res = await api(`/submissions/${id}/mutation-challenge/attempts`, {
-        method: 'POST',
-        body: { input: killerInput },
-      });
-      setMutation(res);
-      setKillerInput('');
-    } catch (e) {
-      setMutationError(e.message);
-    } finally {
-      setMutationBusy(false);
     }
   };
 
@@ -361,67 +327,6 @@ export default function SubmissionDetail() {
             </>
           ) : (
             <div className="alert" style={{ marginBottom: 0 }}>{cex.note}</div>
-          )}
-        </div>
-      ) : null}
-
-      {s.verdict === 'Accepted' ? (
-        <div className="card" style={{ marginBottom: 14 }}>
-          <h3>Mutation challenge</h3>
-          <div className="card-sub">
-            A handful of small, subtly-broken variants of the correct solution have been generated.
-            Your job: type an input that would catch each one — an input where the broken version
-            and the correct one disagree. This is the skill behind writing tests that actually work,
-            not just tests that happen to pass.
-          </div>
-
-          <ErrorBox error={mutationError} />
-
-          {!mutation ? (
-            <div className="row">
-              <button className="primary" onClick={startMutationChallenge} disabled={mutationBusy}>
-                {mutationBusy ? <span className="spin" /> : null}
-                {mutationBusy ? 'Preparing\u2026' : 'Start the challenge'}
-              </button>
-              <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                Not every problem supports this \u2014 some solutions have no safe single-change mutation.
-              </span>
-            </div>
-          ) : (
-            <>
-              <div className="row" style={{ marginBottom: 10, flexWrap: 'wrap', gap: 6 }}>
-                {mutation.mutants.map((m) => (
-                  <Pill key={m.id} tone={m.killed ? 'ok' : 'bad'}>
-                    {m.killed ? `killed \u00b7 ${m.kind}` : `mutant ${m.id} survives`}
-                  </Pill>
-                ))}
-              </div>
-
-              {mutation.allKilled ? (
-                <div className="alert" style={{ marginBottom: 12 }}>
-                  All {mutation.total} mutants killed. Your inputs would have caught every one of these bugs.
-                </div>
-              ) : (
-                <div className="row" style={{ alignItems: 'flex-start', marginBottom: 4 }}>
-                  <textarea
-                    className="mono"
-                    rows={2}
-                    spellCheck={false}
-                    placeholder="An input you think exposes a bug"
-                    value={killerInput}
-                    onChange={(e) => setKillerInput(e.target.value)}
-                    style={{ flex: 1, minWidth: 0 }}
-                  />
-                  <button className="sm primary" onClick={attemptMutationKill} disabled={mutationBusy || !killerInput.trim()}>
-                    {mutationBusy ? <span className="spin" /> : null} Try it
-                  </button>
-                </div>
-              )}
-              <div style={{ color: 'var(--text-faint)', fontSize: 12 }}>
-                {mutation.killedCount} of {mutation.total} killed. A mutant's kind (comparison, logical, or
-                off-by-one) is only revealed once you've caught it \u2014 never its exact source.
-              </div>
-            </>
           )}
         </div>
       ) : null}

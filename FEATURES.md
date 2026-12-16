@@ -43,9 +43,6 @@ precision or an invented population percentile.
 - **Counterexample finder** — after a failed submission, generates a fresh,
   small input (never a stored hidden test) where your code and the reference
   disagree, so you have something concrete to trace.
-- **Mutation-testing challenges** — after solving a problem, try to supply
-  inputs that catch a handful of deliberately-broken variants of the
-  reference solution, to build the skill of writing tests that actually work.
 - **Empirical complexity curve** — runs your submission at several input
   sizes drawn from the problem's own generator and plots the timing against
   reference O(n) / O(n log n) / O(n²) curves, with a marker at the smallest
@@ -105,11 +102,9 @@ precision or an invented population percentile.
 - **Performance page** — deep analytics: score distribution, execution
   efficiency, category pass rates, difficulty trend, per-language stats,
   topic proficiency radar.
-- **Debugging skill, tracked separately from solving skill** — two
-  independent, honestly-labelled signals, each behind its own minimum-sample
-  gate: bug-finding (mutation-challenge kill rate — finding bugs in someone
-  *else's* code) and self-debugging (average submissions to reach Accepted —
-  fixing your *own*). No invented cross-student percentile.
+- **Debugging skill, tracked separately from solving skill** — self-debugging
+  (average submissions to reach Accepted), behind a minimum-sample gate. No
+  invented cross-student percentile.
 - **Confidence calibration report** — per-topic over/under-confidence bands
   computed from stated confidence vs. actual outcome.
 

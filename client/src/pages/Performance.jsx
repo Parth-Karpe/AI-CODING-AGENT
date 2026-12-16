@@ -390,26 +390,7 @@ export default function Performance() {
         <div className="card">
           <h3>Debugging skill</h3>
           <div className="card-sub">
-            Finding bugs in someone else's code and fixing your own are different abilities — tracked
-            separately from solving skill above.
-          </div>
-
-          <div style={{ marginBottom: 14 }}>
-            <div style={{ fontSize: 12.5, color: 'var(--text-dim)', marginBottom: 4 }}>
-              Bug-finding (mutation challenges)
-            </div>
-            {!debugging.bugFinding.available ? (
-              <div style={{ color: 'var(--text-faint)', fontSize: 12.5 }}>{debugging.bugFinding.note}</div>
-            ) : (
-              <>
-                <Meter value={debugging.bugFinding.killRate} />
-                <div style={{ color: 'var(--text-faint)', fontSize: 12, marginTop: 3 }}>
-                  {debugging.bugFinding.killRate}% kill rate — {debugging.bugFinding.totalKilled} of{' '}
-                  {debugging.bugFinding.totalMutants} mutants across {debugging.bugFinding.challenges} challenge
-                  {debugging.bugFinding.challenges === 1 ? '' : 's'} ({debugging.bugFinding.band})
-                </div>
-              </>
-            )}
+            How efficiently you find and fix your own mistakes — tracked separately from solving skill above.
           </div>
 
           <div>

@@ -1330,145 +1330,6 @@ print(a[0])
   });
 });
 
-describe('mutation challenges', () => {
-  let mutToken, mutOther;
-  const sweep = {};
-
-  before(async () => {
-    mutToken = await newUser('mutation-student');
-    mutOther = await newUser('mutation-outsider');
-  });
-
-  const correctPrimeCheck = [
-    'n = int(input())',
-    'if n < 2:',
-    '    print("NOT PRIME")',
-    'else:',
-    '    i = 2',
-    '    prime = True',
-    '    while i * i <= n:',
-    '        if n % i == 0:',
-    '            prime = False',
-    '            break',
-    '        i += 1',
-    '    print("PRIME" if prime else "NOT PRIME")',
-    '',
-  ].join('\n');
-
-  test('a challenge can only be built from an Accepted submission', async () => {
-    const q = await db.get("SELECT public_id FROM questions WHERE title = 'Prime or Not'");
-    const wrong = await api('/api/code/submit', {
-      method: 'POST',
-      body: { questionId: q.public_id, language: 'python', code: 'print("PRIME")\n' },
-      as: mutToken,
-    });
-    assert.notEqual(wrong.body.verdict, 'Accepted');
-
-    const { status, body } = await api(`/api/submissions/${wrong.body.publicId}/mutation-challenge`, {
-      method: 'POST', body: {}, as: mutToken,
-    });
-    assert.equal(status, 409, JSON.stringify(body));
-  });
-
-  test('building a challenge from an Accepted submission yields mutants with no source leaked', async () => {
-    const q = await db.get("SELECT public_id FROM questions WHERE title = 'Prime or Not'");
-    const correct = await api('/api/code/submit', {
-      method: 'POST',
-      body: { questionId: q.public_id, language: 'python', code: correctPrimeCheck },
-      as: mutToken,
-    });
-    assert.equal(correct.body.verdict, 'Accepted');
-    sweep.submissionId = correct.body.publicId;
-
-    const { status, body } = await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, {
-      method: 'POST', body: {}, as: mutToken,
-    });
-    assert.equal(status, 201, JSON.stringify(body));
-    assert.ok(body.total >= 1 && body.total <= 4, `expected 1-4 mutants, got ${body.total}`);
-    assert.equal(body.killedCount, 0);
-
-    const serialised = JSON.stringify(body);
-    assert.ok(!serialised.includes('prime = True'), 'reference/mutant source must never reach the client');
-    for (const m of body.mutants) {
-      assert.equal(m.killed, false);
-      assert.equal(m.kind, undefined, 'the kind of an unkilled mutant must not be revealed');
-    }
-  });
-
-  test('requesting again is idempotent — the same challenge, not a new one', async () => {
-    const first = await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, { method: 'POST', body: {}, as: mutToken });
-    const second = await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, { method: 'POST', body: {}, as: mutToken });
-    assert.equal(second.body.id, first.body.id);
-    const fetched = await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, { as: mutToken });
-    assert.equal(fetched.status, 200);
-    assert.equal(fetched.body.id, first.body.id);
-  });
-
-  test('another user cannot see or attempt someone else’s challenge', async () => {
-    assert.equal((await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, { method: 'POST', body: {}, as: mutOther })).status, 404);
-    assert.equal((await api(`/api/submissions/${sweep.submissionId}/mutation-challenge`, { as: mutOther })).status, 404);
-    assert.equal(
-      (await api(`/api/submissions/${sweep.submissionId}/mutation-challenge/attempts`, {
-        method: 'POST', body: { input: '5\n' }, as: mutOther,
-      })).status,
-      404,
-    );
-  });
-
-  test('a killed mutant reveals only its general kind, never its code, and the kill is cumulative', async () => {
-    // Own account: this test alone makes several attempt calls, which would
-    // otherwise collide with the per-user mutation-challenge rate limit.
-    const killerToken = await newUser('mutation-killer');
-    const q = await db.get("SELECT public_id FROM questions WHERE title = 'Prime or Not'");
-    const fresh = await api('/api/code/submit', {
-      method: 'POST', body: { questionId: q.public_id, language: 'python', code: correctPrimeCheck }, as: killerToken,
-    });
-    assert.equal(fresh.body.verdict, 'Accepted');
-    const challengeSubmissionId = fresh.body.publicId;
-    await api(`/api/submissions/${challengeSubmissionId}/mutation-challenge`, { method: 'POST', body: {}, as: killerToken });
-
-    // A spread of small inputs should kill at least one of the available
-    // comparison / off-by-one mutants for a primality check.
-    const inputs = ['2\n', '4\n', '9\n', '1\n', '0\n', '-3\n'];
-    let last = null;
-    for (const input of inputs) {
-      const { status, body } = await api(`/api/submissions/${challengeSubmissionId}/mutation-challenge/attempts`, {
-        method: 'POST', body: { input }, as: killerToken,
-      });
-      assert.equal(status, 200, JSON.stringify(body));
-      assert.ok(!JSON.stringify(body).includes('while i'), 'an attempt response must never contain mutant source');
-      last = body;
-    }
-    assert.ok(last.killedCount >= 1, 'expected at least one mutant to be killed across these inputs');
-    for (const m of last.mutants) {
-      assert.equal(typeof m.killed, 'boolean');
-      if (m.killed) assert.ok(['comparison', 'logical', 'off-by-one'].includes(m.kind));
-      else assert.equal(m.kind, undefined);
-    }
-
-    // Killed status must persist across a fresh GET, not just the attempt response.
-    const refetched = await api(`/api/submissions/${challengeSubmissionId}/mutation-challenge`, { as: killerToken });
-    assert.equal(refetched.body.killedCount, last.killedCount);
-  });
-
-  test('a problem whose reference has no non-equivalent single mutation is refused honestly', async () => {
-    // Own account, to stay clear of the other tests' rate-limit usage.
-    const noMutantToken = await newUser('mutation-none');
-    // "Add Two Numbers" has no comparison, logical, or +-1 operator at all.
-    const q = await db.get("SELECT public_id FROM questions WHERE title = 'Add Two Numbers'");
-    const ok = await api('/api/code/submit', {
-      method: 'POST',
-      body: { questionId: q.public_id, language: 'python', code: 'a, b = map(int, input().split())\nprint(a + b)\n' },
-      as: noMutantToken,
-    });
-    assert.equal(ok.body.verdict, 'Accepted');
-    const { status, body } = await api(`/api/submissions/${ok.body.publicId}/mutation-challenge`, {
-      method: 'POST', body: {}, as: noMutantToken,
-    });
-    assert.equal(status, 409);
-    assert.equal(body.reason, 'no_mutants');
-  });
-});
 
 describe('empirical complexity curve', () => {
   let cplxToken;
@@ -2990,7 +2851,7 @@ describe('debugging skill, tracked separately from solving skill', () => {
     const as = await newUser(`debugskill-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
 
     const fresh = await api('/api/performance', { as });
-    assert.equal(fresh.body.debugging.bugFinding.available, false);
+    assert.equal(fresh.body.debugging.bugFinding, undefined);
     assert.equal(fresh.body.debugging.selfDebugging.available, false);
 
     // Solve three different problems, one submission each, for "efficient" self-debugging.
@@ -3006,29 +2867,6 @@ describe('debugging skill, tracked separately from solving skill', () => {
     assert.equal(afterSolving.body.debugging.selfDebugging.solved, 3);
     assert.equal(afterSolving.body.debugging.selfDebugging.avgAttemptsToSolve, 1);
     assert.equal(afterSolving.body.debugging.selfDebugging.band, 'efficient');
-
-    // Bug-finding: inject mutation-challenge rows directly (killing real
-    // mutants end-to-end is exercised by the existing mutation-challenge
-    // tests elsewhere; this test only needs to prove the AGGREGATION).
-    const userId = (await api('/api/auth/me', { as })).body.user.id;
-    const subRow = await db.get('SELECT id FROM submissions WHERE public_id = ?', sub.body.publicId);
-    await db.run(
-      `INSERT INTO mutation_challenges (public_id, user_id, question_id, submission_id, mutants_json, killed_json)
-       VALUES (?, ?, (SELECT id FROM questions WHERE public_id = ?), ?, ?, ?)`,
-      `MX-TESTFIXTURE-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      userId,
-      questionId,
-      subRow.id,
-      JSON.stringify([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]),
-      JSON.stringify([1, 2, 3]),
-    );
-
-    const afterMutants = await api('/api/performance', { as });
-    assert.equal(afterMutants.body.debugging.bugFinding.available, true);
-    assert.equal(afterMutants.body.debugging.bugFinding.totalMutants, 4);
-    assert.equal(afterMutants.body.debugging.bugFinding.totalKilled, 3);
-    assert.equal(afterMutants.body.debugging.bugFinding.killRate, 75);
-    assert.equal(afterMutants.body.debugging.bugFinding.band, 'strong');
   });
 });
 

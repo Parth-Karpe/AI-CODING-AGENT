@@ -225,28 +225,9 @@ CREATE TABLE IF NOT EXISTS class_problems (
 
 CREATE INDEX IF NOT EXISTS idx_class_problems_question ON class_problems(question_id);
 
-CREATE TABLE IF NOT EXISTS mutation_challenges (
-  id            SERIAL PRIMARY KEY,
-  public_id     TEXT    NOT NULL UNIQUE,
-  user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  question_id   INTEGER NOT NULL REFERENCES questions(id) ON DELETE CASCADE,
-  submission_id INTEGER NOT NULL REFERENCES submissions(id) ON DELETE CASCADE,
-  mutants_json  TEXT    NOT NULL,
-  killed_json   TEXT    NOT NULL DEFAULT '[]',
-  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_mutation_challenges_submission ON mutation_challenges(submission_id);
-
-CREATE TABLE IF NOT EXISTS mutation_attempts (
-  id           SERIAL PRIMARY KEY,
-  challenge_id INTEGER NOT NULL REFERENCES mutation_challenges(id) ON DELETE CASCADE,
-  input        TEXT    NOT NULL,
-  killed_json  TEXT    NOT NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_mutation_attempts_challenge ON mutation_attempts(challenge_id);
+-- Mutation challenges were removed; their tables (never used) go with them.
+DROP TABLE IF EXISTS mutation_attempts;
+DROP TABLE IF EXISTS mutation_challenges;
 
 CREATE TABLE IF NOT EXISTS help_requests (
   id          SERIAL PRIMARY KEY,

@@ -9,9 +9,6 @@ import { buildApproachReview, buildWorkedSolution, analyzeCode } from '../evalua
 import { findCounterexample } from '../evaluation/counterexample.js';
 import { buildComprehensionCheck, referenceOutputFor } from '../evaluation/comprehensionCheck.js';
 import { normaliseOutput } from '../evaluation/compare.js';
-import {
-  buildMutationChallenge, publicChallenge, attemptMutationChallenge,
-} from '../evaluation/mutationChallenge.js';
 import rateLimit from 'express-rate-limit';
 import { timedAssignmentFor } from '../questions/instructorAuthor.js';
 import { config } from '../config.js';
@@ -336,23 +333,6 @@ submissionsRouter.post('/:id/counterexample', requireAuth, counterexampleLimiter
   }
 });
 
-/**
- * POST /api/submissions/:id/mutation-challenge — create or fetch a mutation
- * challenge for this (Accepted) submission.
- *
- * Idempotent: a submission gets at most one challenge, generated once and
- * reused on every later visit, since generating one costs a run per
- * candidate mutant.
- */
-const mutationLimiter = rateLimit({
-  windowMs: config.rateLimit.windowMs,
-  max: 24,
-  standardHeaders: true,
-  legacyHeaders: false,
-  keyGenerator: (req) => String(req.user?.id ?? req.ip),
-  message: { error: 'Too many challenge requests. Please wait a moment.' },
-});
-
 function loadOwnedSubmissionWithQuestion(publicId, userId) {
   return db.get(
     `SELECT s.*, q.id AS qid, q.reference_code, q.reference_language
@@ -363,83 +343,6 @@ function loadOwnedSubmissionWithQuestion(publicId, userId) {
   );
 }
 
-submissionsRouter.post('/:id/mutation-challenge', requireAuth, mutationLimiter, async (req, res, next) => {
-  try {
-    const s = await loadOwnedSubmissionWithQuestion(req.params.id, req.user.id);
-    if (!s) return res.status(404).json({ error: 'Submission not found.' });
-    if (s.verdict !== 'Accepted') {
-      return res.status(409).json({ error: 'Solve this problem first — the challenge is built from a correct submission.' });
-    }
-
-    const existing = await db.get('SELECT * FROM mutation_challenges WHERE submission_id = ?', s.id);
-    if (existing) return res.json(publicChallenge(existing));
-
-    const built = await buildMutationChallenge({
-      question: { id: s.qid, reference_code: s.reference_code, reference_language: s.reference_language },
-      userId: req.user.id,
-      submissionId: s.id,
-    });
-    if (!built.ok) {
-      return res.status(409).json({
-        error:
-          built.reason === 'all_equivalent'
-            ? 'No meaningful mutation challenge could be built for this problem — every small change behaved the same way.'
-            : 'A mutation challenge could not be built for this problem.',
-        reason: built.reason,
-      });
-    }
-    return res.status(201).json(publicChallenge(built.challenge));
-  } catch (err) {
-    return next(err);
-  }
-});
-
-/** GET /api/submissions/:id/mutation-challenge — current progress, if one exists. */
-submissionsRouter.get('/:id/mutation-challenge', requireAuth, async (req, res, next) => {
-  try {
-    const s = await loadOwnedSubmissionWithQuestion(req.params.id, req.user.id);
-    if (!s) return res.status(404).json({ error: 'Submission not found.' });
-    const existing = await db.get('SELECT * FROM mutation_challenges WHERE submission_id = ?', s.id);
-    if (!existing) return res.status(404).json({ error: 'No challenge has been started for this submission yet.' });
-    return res.json(publicChallenge(existing));
-  } catch (err) {
-    return next(err);
-  }
-});
-
-/**
- * POST /api/submissions/:id/mutation-challenge/attempts — try one input
- * against every not-yet-killed mutant.
- */
-submissionsRouter.post(
-  '/:id/mutation-challenge/attempts',
-  requireAuth,
-  mutationLimiter,
-  validate(z.object({ input: z.string().min(0).max(64 * 1024) })),
-  async (req, res, next) => {
-    try {
-      const s = await loadOwnedSubmissionWithQuestion(req.params.id, req.user.id);
-      if (!s) return res.status(404).json({ error: 'Submission not found.' });
-
-      const challenge = await db.get('SELECT * FROM mutation_challenges WHERE submission_id = ?', s.id);
-      if (!challenge) return res.status(404).json({ error: 'No challenge has been started for this submission yet.' });
-
-      const result = await attemptMutationChallenge({
-        challengeRow: challenge,
-        question: { reference_code: s.reference_code, reference_language: s.reference_language },
-        input: req.body.input.endsWith('\n') || req.body.input === '' ? req.body.input : `${req.body.input}\n`,
-      });
-      if (!result.ok) {
-        return res.status(502).json({ error: 'The reference solution could not be run on that input.' });
-      }
-
-      const refreshed = await db.get('SELECT * FROM mutation_challenges WHERE id = ?', challenge.id);
-      return res.json({ ...publicChallenge(refreshed), killedThisAttempt: result.killedThisAttempt });
-    } catch (err) {
-      return next(err);
-    }
-  },
-);
 
 
 /**
